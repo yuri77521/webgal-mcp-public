@@ -6,8 +6,8 @@ from pathlib import Path
 import sys
 
 import live2d
-from books import assign, books, edit, lookup, manifest, pending_summary, recover, scan
-from catalog import CATEGORIES, FIELDS, check_key, discover, readable, writing
+from books import assign, books, edit, lookup, manifest, pending_summary, reclassify, recover, scan
+from catalog import CATEGORIES, FIELDS, GENERAL, check_key, discover, load_categories, readable, writing
 
 
 def encode(obj):
@@ -161,15 +161,19 @@ def stats(args, root, loaded, state):
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     commands = p.add_subparsers(dest="action", required=True)
-    for action in ("init", "scan", "recover", "assign", "search", "show", "stats", "tag", "set",
-                   "live2d-ingest", "verify-live2d"):
+    for action in ("init", "scan", "recover", "assign", "reclassify", "search", "show", "stats",
+                   "tag", "set", "live2d-ingest", "verify-live2d"):
         c = commands.add_parser(action)
         c.add_argument("library", type=Path)
         if action in ("init", "scan"):
             c.add_argument("--layout-confirmed", action="store_true")
+        if action in ("search", "stats", "assign", "reclassify"):
+            c.add_argument("--type", required=action in ("assign", "reclassify"),
+                           help="内置或素材库配置的类别")
         if action in ("search", "stats", "assign"):
-            c.add_argument("--type", choices=CATEGORIES, required=action == "assign")
             c.add_argument("--group", required=action == "assign")
+        if action == "reclassify":
+            c.add_argument("--apply", action="store_true", help="写入索引；默认只预览")
         if action == "search":
             c.add_argument("--dir", dest="directory")
             c.add_argument("--term", action="append", default=[])
@@ -209,6 +213,11 @@ def parser():
     return p
 
 
+def validate_type(kind, custom):
+    if kind is not None and kind not in CATEGORIES and kind not in custom:
+        raise ValueError(f"未知类型：{kind}")
+
+
 def run():
     args = parser().parse_args()
     root = args.library.resolve()
@@ -217,16 +226,20 @@ def run():
     payload = None
     if args.action == "live2d-ingest":
         payload = live2d.load_payload(args.input, sys.stdin.buffer)
-    if args.action in ("search", "show", "stats"):
-        manifest(root)
+    preview = args.action == "reclassify" and not args.apply
+    if args.action in ("search", "show", "stats") or preview:
+        custom = manifest(root)
+        validate_type(getattr(args, "type", None), custom)
         state = live2d.load(root)
         if args.action == "search":
-            loaded = books(root, args.type, args.group)
+            loaded = books(root, args.type, args.group, custom=custom)
             result = search(args, root, loaded, args.term, state)
             if not result["候选"] and args.fallback and not args.offset:
                 result = search(args, root, loaded, args.fallback, state)
             return result
-        loaded = books(root)
+        loaded = books(root, custom=custom)
+        if preview:
+            return reclassify(root, loaded, args.type, custom, live2d.excluded_paths(state), apply=False)
         if args.action == "stats":
             if args.offset < 0:
                 raise ValueError("offset 须为非负整数")
@@ -245,13 +258,17 @@ def run():
         return {"路径": args.path, **{f: row[f][1] for f in fields}}
     with writing(root):
         if args.action == "recover":
-            return recover(root)
+            return recover(root, load_categories(root))
         create = args.action in ("init", "scan")
-        manifest(root, create, create and args.layout_confirmed)
-        loaded = books(root)
+        custom = manifest(root, create, create and args.layout_confirmed)
+        validate_type(getattr(args, "type", None), custom)
+        loaded = books(root, custom=custom)
         if create:
             state = live2d.load(root)
-            return scan(root, loaded, live2d.excluded_paths(state))
+            return scan(root, loaded, live2d.excluded_paths(state), custom)
+        if args.action == "reclassify":
+            state = live2d.load(root)
+            return reclassify(root, loaded, args.type, custom, live2d.excluded_paths(state), apply=True)
         if args.action == "verify-live2d":
             lookup(loaded, args.path)
             if not live2d.has_live2d_ref(args.path):
@@ -261,16 +278,15 @@ def run():
         if args.action == "live2d-ingest":
             return live2d.ingest(root, payload, loaded)
         if args.action == "assign":
-            return assign(root, loaded, args.path, args.type, args.group)
+            return assign(root, loaded, args.path, args.type, args.group, custom=custom)
         if args.action == "set" and args.field == "类型":
-            if args.value not in CATEGORIES:
-                raise ValueError("未知类型")
+            validate_type(args.value, custom)
             current = lookup(loaded, args.path)
             if current.path.parent.name == args.value:
                 return {"路径": args.path, "类型": args.value}
             if args.value == "立绘":
                 raise ValueError("请用 assign --type 立绘 --group 角色名 指定归属")
-            return assign(root, loaded, args.path, args.value, "_通用")
+            return assign(root, loaded, args.path, args.value, GENERAL, custom=custom)
         book = lookup(loaded, args.path)
         return edit(book, args.path, "标签" if args.action == "tag" else args.field,
                     args.value, args.action == "tag")

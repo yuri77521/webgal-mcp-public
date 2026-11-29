@@ -1,5 +1,7 @@
 """Storage primitives for the editable WebGAL catalog."""
 from contextlib import contextmanager
+from dataclasses import dataclass
+import json
 import os
 from pathlib import Path, PureWindowsPath
 import stat
@@ -13,6 +15,8 @@ GENERAL = "_通用"
 FIELDS = ("名称", "类型", "描述", "标签", "来源", "授权")
 IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".bmp"}
 AUDIO = {".ogg", ".mp3", ".wav", ".m4a", ".flac", ".aac", ".opus", ".weba"}
+MEDIA = {"image": IMAGES, "audio": AUDIO}
+CATEGORY_CONFIG = ".webgal-categories.json"
 CATEGORIES = {
     "背景": {"bg", "background", "backgrounds", "背景"},
     "立绘": {"figure", "figures", "portrait", "portraits", "立绘", "立繪"},
@@ -35,6 +39,73 @@ def check_key(key):
             or "\\" in key or any(ord(ch) < 32 for ch in key)
             or PureWindowsPath(key).drive or (os.name == "nt" and ":" in key)):
         raise ValueError(f"无效的库内相对路径 {key!r}")
+
+
+def group_name(value):
+    check_key(value)
+    if ("/" in value or any(c in '<>:"|?*' for c in value)
+            or value.endswith((" ", ".")) or PureWindowsPath(value).is_reserved()):
+        raise ValueError("分组名须是可用的单个文件名")
+    return value
+
+
+@dataclass(frozen=True)
+class CustomCategory:
+    media: str
+    directories: tuple[str, ...]
+
+
+def load_categories(root):
+    raw = read_index(root / CATEGORY_CONFIG)
+    if raw is None:
+        return {}
+
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("配置有重复键")
+        return fields
+
+    try:
+        data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_fields)
+        if not isinstance(data, dict):
+            raise ValueError("须用类别名称作为 JSON 对象的键")
+        names = {kind.casefold() for kind in CATEGORIES}
+        routes = set()
+        custom = {}
+        for name, rule in data.items():
+            group_name(name)
+            if name != name.strip() or name.casefold() in names:
+                raise ValueError(f"类别名有首尾空白或与已有类别重名：{name!r}")
+            if not isinstance(rule, dict) or rule.keys() != {"media", "directories"}:
+                raise ValueError(f"{name} 须指定 media 和 directories")
+            media, directories = rule["media"], rule["directories"]
+            if media not in ("image", "audio") or not isinstance(directories, list) or not directories:
+                raise ValueError(f"{name} 的 media 须为 image 或 audio，directories 须为非空列表")
+            for directory in directories:
+                if not isinstance(directory, str):
+                    raise ValueError(f"{name} 的目录须为字符串")
+                check_key(directory)
+                folded = directory.casefold()
+                if folded.split("/")[0] == CATALOG or ".git" in folded.split("/"):
+                    raise ValueError(f"不可归类索引或 Git 目录：{directory}")
+                route = (media, folded)
+                if route in routes:
+                    raise ValueError(f"同种媒体的目录规则重复：{directory}")
+                routes.add(route)
+            names.add(name.casefold())
+            custom[name] = CustomCategory(media, tuple(directories))
+        return custom
+    except ValueError as error:
+        raise ValueError(f"{CATEGORY_CONFIG}: {error}") from error
+
+
+def custom_route(key, custom):
+    suffix = Path(key).suffix.casefold()
+    return max(((kind, directory) for kind, rule in custom.items()
+                if suffix in MEDIA[rule.media]
+                for directory in rule.directories if key.startswith(directory + "/")),
+               key=lambda route: len(route[1]), default=None)
 
 
 def category(key):
