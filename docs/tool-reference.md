@@ -2,6 +2,28 @@
 
 第一次使用请先看 [README 快速上手](../README.md#快速上手)。如果你想从文章开始创作，见 [Creator Skill 用法](../README.md#用-creator-skill-把文章做成短篇)。本页说明工具、路径和写入限制。
 
+## 环境要求与验证版本
+
+- Creator 和 Editor 需要 Windows 或 Linux、Git、Node.js **24.x** 和 WebGAL Terre。
+- 在 Linux 上导入 Live2D 模型包还需要 Python 3，以及支持 `renameat2(RENAME_NOREPLACE)` 的内核和文件系统。
+- Librarian 需要 Python **3.10+**。Creator 或 Editor 通过 Librarian 查找素材时也需要 Python。
+
+下表列出 Windows 验收使用过的版本。Antigravity 的平台范围、尚未验收项目及 Web 导出的 Live2D 限制见接入指南。
+
+| 工具 | 本机版本 |
+| --- | --- |
+| Windows | Windows 11 25H2（64 位） |
+| Codex | `0.167.0-alpha.4.1` |
+| DeepSeek Harness（`dsh`） | `0.2.1-rc.5` |
+| Antigravity App（Windows） | `2.36.0` |
+| Antigravity CLI（Windows） | `1.5.18` |
+| Git for Windows | `2.54.0.windows.1` |
+| Node.js / npm | `24.9.0` / `11.6.0` |
+| WebGAL Terre | `4.6.7.0` |
+| Python | `3.12.10` |
+
+[DSH 验收范围](deepseek-harness.md#验证范围与真机验收清单) · [Antigravity App 与 CLI 验收](antigravity-app.md#实测结果)
+
 ## 手动安装
 
 准备 Windows、Git、Node.js 24、Codex CLI 和 [WebGAL Terre](https://github.com/OpenWebGAL/WebGAL_Terre/releases)。启动 Terre，在测试工程里保存一句开场对白。在 PowerShell 中下载并构建 MCP：
@@ -26,7 +48,7 @@ npm run build
 1. 从仓库中把整个 [`skills/webgal-librarian`](../skills/webgal-librarian/) 目录复制到 `~/.agents/skills/webgal-librarian`，保留其中的 `scripts/`、`references/` 和 `agents/`。
 2. 在 PowerShell 运行 `python --version` 确认版本。在新 Codex 对话中调用 `$webgal-librarian`，并提供素材库路径。可直接复制 [README 的接管示例](../README.md#用-librarian-管理共享素材库)。
 
-根 `INDEX.md` 链接到可手动编辑的 Markdown 分册。Creator 和 Editor 使用 Librarian 的有界搜索与本机项目选材记录，可直接从故事初选延续到表情替换。字段、标签分隔符和相对路径写法见[索引格式](../skills/webgal-librarian/references/index-format.md)。
+根 `INDEX.md` 链接到可手动编辑的 Markdown 分册。Creator 和 Editor 使用 Librarian 的有界搜索与本机项目选材记录，可直接从故事初选延续到表情替换。换一个对话也可以复用该项目的选材记录，例如沿用原服装和姿态，只换表情。字段、标签分隔符和相对路径写法见[索引格式](../skills/webgal-librarian/references/index-format.md)。
 
 ## 本机配置
 
