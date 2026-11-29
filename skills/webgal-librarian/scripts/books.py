@@ -2,19 +2,12 @@
 from collections import defaultdict
 import hashlib
 import json
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import re
 
-from catalog import (AUDIO, IMAGES, CATALOG, CATEGORIES, FIELDS, GENERAL, HEADER, MANIFEST, UNKNOWN,
-                     category, check_key, discover, linked, parse, read_index, readable, save)
-
-
-def group_name(value):
-    check_key(value)
-    if ("/" in value or any(c in '<>:"|?*' for c in value)
-            or value.endswith((" ", ".")) or PureWindowsPath(value).is_reserved()):
-        raise ValueError("分组名须是可用的单个文件名")
-    return value
+from catalog import (AUDIO, IMAGES, CATALOG, CATEGORIES, CATEGORY_CONFIG, FIELDS, GENERAL, HEADER,
+                     MANIFEST, MEDIA, UNKNOWN, category, check_key, custom_route, discover,
+                     group_name, linked, load_categories, parse, read_index, readable, save)
 
 
 def clean_dir(path, create=False):
@@ -28,11 +21,13 @@ def clean_dir(path, create=False):
 def manifest(root, create=False, confirmed=False):
     path = root / "INDEX.md"
     raw = read_index(path)
+    custom = load_categories(root)
     if raw is not None:
         if not raw.decode("utf-8-sig").replace("\r\n", "\n").startswith(MANIFEST):
             raise ValueError("已有 INDEX.md 格式与 v2 不同，原文件已保留；请选择其他库或另行处理旧索引。")
     elif create:
-        if not confirmed and any(p.name != ".webgal-librarian.lock" for p in root.iterdir()):
+        metadata = {".webgal-librarian.lock", CATEGORY_CONFIG}
+        if not confirmed and any(p.name not in metadata for p in root.iterdir()):
             raise ValueError("请先问用户是否保留原目录，只建索引。确认后传 --layout-confirmed。")
         if (root / CATALOG).exists() or (root / CATALOG).is_symlink():
             raise ValueError("catalog 已被占用，请先核对目录")
@@ -43,8 +38,18 @@ def manifest(root, create=False, confirmed=False):
     if read_index(root / ".webgal-regroup.json") is not None:
         raise ValueError("分组调整未完成，请执行 recover 复核并续写")
     clean_dir(root / CATALOG, create)
-    for kind in CATEGORIES:
+    kinds = CATEGORIES | custom
+    for kind in kinds:
         clean_dir(root / CATALOG / kind, create)
+    for directory in (root / CATALOG).glob("*"):
+        if directory.name in kinds or linked(directory) or not directory.is_dir():
+            continue
+        for path in directory.glob("*.md"):
+            if not linked(path) and path.is_file():
+                text = path.read_text(encoding="utf-8-sig", errors="replace")
+                if text.startswith(HEADER) and any(line.startswith("## ") for line in text.splitlines()):
+                    raise ValueError(f"分册类别 {directory.name} 仍有记录，请恢复其类别配置")
+    return custom
 
 
 class Book:
@@ -69,12 +74,12 @@ class Book:
         save(self.path, self.raw, "".join(self.lines))
 
 
-def books(root, kind=None, group=None):
+def books(root, kind=None, group=None, *, custom=None):
     if group is not None:
         group_name(group)
     loaded = {}
     seen = set()
-    for k in ([kind] if kind else CATEGORIES):
+    for k in ([kind] if kind else CATEGORIES | (custom or {})):
         directory = root / CATALOG / k
         if not directory.exists():
             continue
@@ -102,7 +107,12 @@ def lookup(loaded, key):
     raise ValueError("索引中找不到该路径")
 
 
-def auto_group(key):
+def auto_group(key, custom):
+    route = custom_route(key, custom)
+    if route is not None:
+        kind, directory = route
+        folders = key[len(directory) + 1:].split("/")[:-1]
+        return kind, group_name(folders[0]) if folders else GENERAL
     kind = category(key)
     if kind not in CATEGORIES:
         return None
@@ -130,14 +140,14 @@ def pending_summary(keys):
     return {"待决定": len(keys), "目录数": len(counts), "目录示例": sorted(counts.items())[:5]}
 
 
-def scan(root, loaded, excluded=None):
+def scan(root, loaded, excluded, custom):
     existing = {key for book in loaded.values() for key in book.keys}
     found = discover(root, excluded)
     added = 0
     pending = []
     changed = set()
     for key in sorted(found - existing):
-        identity = auto_group(key)
+        identity = auto_group(key, custom)
         if identity is None:
             pending.append(key)
             continue
@@ -154,22 +164,28 @@ def scan(root, loaded, excluded=None):
             **pending_summary(pending)}
 
 
-def assign(root, loaded, key, kind, group):
+def assign(root, loaded, key, kind, group, *, custom=None):
     check_key(key)
     group_name(group)
+    custom = custom or {}
     if kind == "Live2D":
         raise ValueError("Live2D 条目只能由 MCP 检查结果建档")
-    if Path(key).suffix.casefold() not in (IMAGES if kind in ("立绘", "背景") else AUDIO):
+    extensions = MEDIA[custom[kind].media] if kind in custom else (
+        IMAGES if kind in ("立绘", "背景") else AUDIO)
+    if Path(key).suffix.casefold() not in extensions:
         raise ValueError("文件格式与指定素材类型不符")
     if (key.split("/")[0].casefold() == CATALOG or ".git" in key.casefold().split("/")
             or not readable(root, key, {})):
         raise ValueError("素材不可读")
+    directory = root / CATALOG / kind
     for (k, g), book in loaded.items():
         if key in book.keys:
             if (k, g) == (kind, group):
                 return {"路径": key, "分组": group}
-            return regroup(root, key, loaded, (k, g), (kind, group))
-    book = Book(root / CATALOG / kind / (group + ".md"))
+            transfer(root, loaded, {(k, g): {key: (kind, group)}}, custom)
+            return {"路径": key, "类型": kind, "分组": group}
+    clean_dir(directory, create=True)
+    book = Book(directory / (group + ".md"))
     book.append(key, kind)
     book.save()
     return {"路径": key, "分组": group}
@@ -194,23 +210,27 @@ def fingerprint(data):
     return hashlib.sha256(data).hexdigest() if data is not None else None
 
 
-def recover(root):
+def recover(root, custom=None):
     journal = root / ".webgal-regroup.json"
     raw = read_index(journal)
     if raw is None:
         return {"恢复": 0}
     clean_dir(root / CATALOG)
     items = json.loads(raw)
-    if not isinstance(items, list) or len(items) != 2:
+    if not isinstance(items, list) or len(items) < 2:
         raise ValueError("分组调整记录格式异常")
     updates = []
+    seen = set()
     for item in items:
         kind, group = item["book"]
-        if kind not in CATEGORIES:
-            raise ValueError("分册类型无效")
+        if kind not in CATEGORIES and kind not in (custom or {}):
+            raise ValueError(f"分册类型无效：{kind}，请核对类别配置")
         directory = root / CATALOG / kind
         clean_dir(directory)
         path = directory / (group_name(group) + ".md")
+        if path in seen:
+            raise ValueError(f"分组调整记录包含重复分册：{path.name}")
+        seen.add(path)
         current = read_index(path)
         text = item["text"]
         parse(text.encode("utf-8"))
@@ -225,24 +245,70 @@ def recover(root):
     return {"恢复": len(updates)}
 
 
-def regroup(root, key, loaded, source, target):
-    old = loaded[source]
-    kind, group = target
-    dest = loaded.get(target) or Book(root / CATALOG / kind / (group + ".md"))
-    starts = [i for i, line in enumerate(old.lines) if line.startswith("## ")]
-    first = next(i for i in starts if old.lines[i].rstrip("\r\n")[3:] == key)
-    last = next((i for i in starts if i > first), len(old.lines))
-    block = old.lines[first:last]
-    number = old.rows[key]["类型"][0] - first
-    ending = block[number][len(block[number].rstrip("\r\n")):]
-    block[number] = f"- 类型: {kind}{ending}"
-    prefix = "".join(dest.lines)
-    if not prefix.endswith(("\n", "\r")):
-        prefix += dest.newline
-    dest_text = prefix + dest.newline + "".join(block)
-    updates = [(dest, target, dest_text), (old, source, "".join(old.lines[:first] + old.lines[last:]))]
+def transfer(root, loaded, moves, custom):
+    additions = defaultdict(list)
+    removals = []
+    for source, entries in moves.items():
+        book = loaded[source]
+        starts = [i for i, line in enumerate(book.lines) if line.startswith("## ")]
+        kept = book.lines[:starts[0]]
+        for first, last in zip(starts, starts[1:] + [len(book.lines)]):
+            block = book.lines[first:last]
+            key = block[0].rstrip("\r\n")[3:]
+            if key in entries:
+                target = entries[key]
+                number = book.rows[key]["类型"][0] - first
+                ending = block[number][len(block[number].rstrip("\r\n")):]
+                block[number] = f"- 类型: {target[0]}{ending}"
+                additions[target].append("".join(block))
+            else:
+                kept.extend(block)
+        removals.append((book, source, "".join(kept)))
+
+    updates = []
+    target_names = set()
+    for target, blocks in additions.items():
+        kind, group = target
+        directory = root / CATALOG / kind
+        folded = (kind.casefold(), group.casefold())
+        if folded in target_names:
+            raise ValueError(f"目标分册名仅大小写不同：{kind}/{group}")
+        target_names.add(folded)
+        book = loaded.get(target) or Book(directory / (group_name(group) + ".md"))
+        if book.raw is not None and target not in loaded:
+            raise ValueError(f"目标分册与已有文件重名：{kind}/{group}")
+        text = "".join(book.lines)
+        for block in blocks:
+            if not text.endswith(("\n", "\r")):
+                text += book.newline
+            text += book.newline + block
+        updates.append((book, target, text))
+    updates.extend(removals)
+    for book, _, _ in updates:
+        clean_dir(book.path.parent, create=True)
     journal = [{"book": identity, "before": fingerprint(book.raw), "text": text}
                for book, identity, text in updates]
     save(root / ".webgal-regroup.json", None, json.dumps(journal, ensure_ascii=False))
-    recover(root)
-    return {"路径": key, "类型": kind, "分组": group}
+    recover(root, custom)
+
+
+def reclassify(root, loaded, kind, custom, excluded, apply):
+    if kind not in custom:
+        raise ValueError("请用 --type 指定已配置的自定义类别")
+    moves = {}
+    counts = defaultdict(int)
+    for (current, group), book in loaded.items():
+        if current in (kind, "Live2D"):
+            continue
+        entries = {}
+        for key in book.keys - excluded:
+            route = custom_route(key, custom)
+            if route is not None and route[0] == kind:
+                entries[key] = (kind, group_name(group))
+        if entries:
+            moves[current, group] = entries
+            counts[current] += len(entries)
+    if apply and moves:
+        transfer(root, loaded, moves, custom)
+    return {"类型": kind, "模式": "写入" if apply else "预览",
+            "调整条数": sum(counts.values()), "原类型数量": dict(counts)}

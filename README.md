@@ -40,4 +40,6 @@
 
 只整理图片和音频时，可以单独安装 Librarian。[单独安装](docs/tool-reference.md#单独安装-librarian)
 
+可以在素材库根目录的 `.webgal-categories.json` 自定义头像、武器贴图等一级类别。已有条目可以先预览再迁移，沿用素材路径和手写标签。[配置和迁移方法](skills/webgal-librarian/references/index-format.md#自定义一级类别)
+
 [环境与版本](docs/tool-reference.md#环境要求与验证版本) · [工具参考](docs/tool-reference.md) · [Live2D 模型与演出](docs/tool-reference.md#live2d-模型与演出) · [许可证](LICENSE)

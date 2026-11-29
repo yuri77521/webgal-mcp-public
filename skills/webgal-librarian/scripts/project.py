@@ -140,8 +140,8 @@ def run():
             if "库根" not in data:
                 raise ValueError("请先绑定用户指定的库")
             root = Path(data["库根"])
-            manifest(root)
-            lookup(books(root), args.path)
+            custom = manifest(root)
+            lookup(books(root, custom=custom), args.path)
             choice = {"路径": args.path, "工程目标": args.target}
             if live2d.has_live2d_ref(args.path):
                 if args.game_selector is not None:

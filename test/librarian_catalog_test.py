@@ -179,6 +179,77 @@ class CatalogTest(unittest.TestCase):
         self.assertIn("重复", self.catalog("scan", ok=False))
         self.assertEqual(duplicate.read_bytes(), p.read_bytes())
 
+    def test_per_library_categories_reclassify_keeps_metadata_and_paths(self):
+        key = "頭像/朝日/微笑.png"
+        missing = "頭像/弓/平常.png"
+        portrait = "立绘/朝日/朝日_01.png"
+        weapon = "其他/武器貼圖/剑.png"
+        for path in (key, missing, portrait, weapon):
+            self.media(path)
+        self.catalog("scan", "--layout-confirmed")
+        self.catalog("assign", key, "--type", "立绘", "--group", "朝日")
+        self.catalog("assign", missing, "--type", "立绘", "--group", "弓")
+        self.catalog("set", key, "名称", "角色头像")
+        self.catalog("set", key, "描述", "微笑表情")
+        self.catalog("set", key, "标签", "自订标签、微笑")
+        self.catalog("set", key, "来源", "旧素材包")
+        self.catalog("set", key, "授权", "禁止商用")
+        self.catalog("tag", missing, "暂缺标签")
+        (self.lib / missing).unlink()
+        old = self.lib / "catalog/立绘/朝日.md"
+        old.write_bytes(old.read_bytes() + "\n手写备注。\n".encode("utf-8"))
+        before = old.read_bytes()
+        record = self.catalog("show", "--path", key, "--source", "--license")
+        media = (self.lib / key).read_bytes()
+        config = self.lib / ".webgal-categories.json"
+        config.write_text(json.dumps({
+            "頭像": {"media": "image", "directories": ["頭像"]},
+            "其他图片": {"media": "image", "directories": ["其他"]},
+            "武器貼圖": {"media": "image", "directories": ["其他/武器貼圖"]},
+        }, ensure_ascii=False), encoding="utf-8")
+
+        self.assertEqual(self.catalog("reclassify", "--type", "頭像")["调整条数"], 2)
+        target = self.lib / "catalog/頭像/朝日.md"
+        self.assertFalse(target.exists())
+        self.assertEqual(old.read_bytes(), before)
+        self.assertEqual(self.catalog("reclassify", "--type", "頭像", "--apply")["调整条数"], 2)
+        self.assertEqual(self.catalog("reclassify", "--type", "頭像", "--apply")["调整条数"], 0)
+        self.assertEqual(self.catalog("show", "--path", key, "--source", "--license"),
+                         {**record, "类型": "頭像"})
+        self.assertEqual((self.lib / key).read_bytes(), media)
+        self.assertIn("手写备注。", target.read_text(encoding="utf-8"))
+        self.assertIn("暂缺标签", (self.lib / "catalog/頭像/弓.md").read_text(encoding="utf-8"))
+        self.assertEqual(self.catalog("stats", "--type", "頭像")["缺失"], 1)
+        self.assertEqual(self.catalog("search", "--type", "頭像", "--group", "朝日",
+                                      "--term", "自订标签")["候选"][0]["路径"], key)
+        self.assertEqual(self.catalog("search", "--type", "立绘")["候选"][0]["路径"], portrait)
+
+        self.media("頭像/朝日/生气.png")
+        self.assertEqual(self.catalog("scan")["新增"], 2)
+        self.assertEqual(self.catalog("search", "--type", "武器貼圖")["候选"][0]["路径"], weapon)
+        self.assertFalse(self.catalog("search", "--type", "其他图片")["候选"])
+        self.cli("project.py", "bind", "custom-game", self.lib)
+        self.cli("project.py", "remember", "custom-game", "--scene", "start.txt",
+                 "--cue", "头像", "--path", key, "--target", "figure/微笑.png")
+        config.rename(config.with_suffix(".bak"))
+        self.assertIn("恢复其类别配置", self.catalog("stats", ok=False))
+
+    def test_custom_assignment_validates_media_and_directory_conflicts(self):
+        sound = "other/signal.wav"
+        image = "other/icon.png"
+        self.media(sound)
+        self.media(image)
+        self.catalog("scan", "--layout-confirmed")
+        config = self.lib / ".webgal-categories.json"
+        config.write_text('{"语音":{"media":"audio","directories":["语音"]}}', encoding="utf-8")
+        self.catalog("assign", sound, "--type", "语音", "--group", "示例")
+        self.assertEqual(self.catalog("show", "--path", sound)["类型"], "语音")
+        self.assertIn("格式", self.catalog("assign", image, "--type", "语音", "--group", "示例",
+                                         ok=False))
+        config.write_text('{"语音":{"media":"audio","directories":["语音"]},'
+                          '"配音":{"media":"audio","directories":["语音"]}}', encoding="utf-8")
+        self.assertIn("规则重复", self.catalog("scan", ok=False))
+
     def test_project_handoff_across_processes(self):
         key = "背景/教室.png"
         self.media(key)
