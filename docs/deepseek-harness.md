@@ -13,7 +13,7 @@
 ## 前置环境
 
 1. 准备好 **Windows 或 Linux、Node.js 24、Git、DeepSeek Harness (`dsh`)** 和正在运行的 [WebGAL Terre](https://github.com/OpenWebGAL/WebGAL_Terre/releases)，并准备一个专用测试工程（下文沿用 `my-game` 作为工程 ID）。
-2. 先按 [README 快速上手](../README.md#1-下载并构建) 完成构建并准备好本机 `webgal-mcp.local.json`：
+2. 用下方命令构建 MCP，再按[本机配置](tool-reference.md#本机配置)准备 `webgal-mcp.local.json`。
 
 ```bash
 git clone https://github.com/yuri77521/webgal-mcp-public.git
