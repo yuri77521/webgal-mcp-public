@@ -32,6 +32,8 @@ Keep the reviewed story revision, grouped asset decision, coverage, and any acce
 
 ## Prepare files and cues
 
+多角色同框时，按[多角色 PNG 比例](../../webgal-staging/references/figure-and-composition.md#多角色同框的-png-比例)用画布尺寸及可见人物的像素尺寸校准初始缩放。已套用 `setTransform` 的静态立绘按[连续两行配方](../../webgal-staging/references/figure-and-composition.md#已变换的-png-换表情)换表情，保留当时的站位和缩放。
+
 Prepare new files in the registered asset source outside the game. Inspect exact file hashes with `asset_source_inspect` and include the revision in the proposed `import_asset` operation in `change_plan`. Use new target names and known existing parent directories. Reuse verified identical assets by reference. Plan licensed cover/background imports and supported title/config fields together with `edit_config` based on `project_inspect.configRevision`. The draft references staged assets; game imports take effect only through `change_apply`, after the Terre handoff, formal plan, and separate user approval in that order. Run the [batch preflight](sync-and-handoff.md#batch-preflight) before planning and validate each accepted batch.
 
 Plan music, one-shot effects, and sustained ambience separately. For a sustained cue, record where it starts, what continues across scenes, and where it stops or fades. Where an in-engine fade is unavailable, use a tested, compatible staged fade asset if needed. Inspect audio transitions with a real browser and use playback and source levels to judge mixing. A playback probe alone cannot establish acceptable listening quality. If a cue needs a fallback, handle silence or narration at the asset readiness gate.
