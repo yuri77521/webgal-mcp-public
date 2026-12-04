@@ -35,20 +35,20 @@ npm ci
 npm run build
 ```
 
-按下方[本机配置](#本机配置)登记工程和 MCP。要使用 Creator Skill，把 [`skills/webgal-creator`](../skills/webgal-creator/) 整个目录复制到 `~/.agents/skills/webgal-creator`，在 Codex 中调用 `$webgal-creator`。如果找不到 Skill，重启 Codex。[Codex Skill 安装说明](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)
+按下方[本机配置](#本机配置)登记工程和 MCP。要使用 Creator Skill，把 [`skills/webgal-creator`](https://github.com/yuri77521/webgal-mcp-public/tree/main/skills/webgal-creator) 整个目录复制到 `~/.agents/skills/webgal-creator`，在 Codex 中调用 `$webgal-creator`。如果找不到 Skill，重启 Codex。[Codex Skill 安装说明](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)
 
-编辑已有工程时，将 [webgal-editor](../skills/webgal-editor/) 整个目录复制到同一 skills 目录。需要在场景里编排 Live2D 角色时，再把 [webgal-live2d](../skills/webgal-live2d/) 整个目录复制到所用 Creator 或 Editor 旁边，保留原目录名。两者会在处理模型演出时读取它。普通工程和 Librarian 单独建库均可跳过这一步。
+编辑已有工程时，将 [webgal-editor](https://github.com/yuri77521/webgal-mcp-public/tree/main/skills/webgal-editor) 整个目录复制到同一 skills 目录。需要在场景里编排 Live2D 角色时，再把 [webgal-live2d](https://github.com/yuri77521/webgal-mcp-public/tree/main/skills/webgal-live2d) 整个目录复制到所用 Creator 或 Editor 旁边，保留原目录名。两者会在处理模型演出时读取它。普通工程和 Librarian 单独建库均可跳过这一步。
 
-需要共用演出参考时，将整个 [webgal-staging](../skills/webgal-staging/) 目录复制到所用 Creator 或 Editor 旁边，保留 `references/`。两端通过同级路径读取对应主题。单独咨询构图与时序时也可以直接调用 `$webgal-staging`。
+需要共用演出参考时，将整个 [webgal-staging](https://github.com/yuri77521/webgal-mcp-public/tree/main/skills/webgal-staging) 目录复制到所用 Creator 或 Editor 旁边，保留 `references/`。两端通过同级路径读取对应主题。单独咨询构图与时序时也可以直接调用 `$webgal-staging`。
 
 ### 单独安装 Librarian
 
 普通素材管理与离线查询需要 Python 3.10 或更高版本。首次为 Live2D 建档或刷新模型信息，另需安装 MCP 并登记模型素材目录。
 
-1. 从仓库中把整个 [`skills/webgal-librarian`](../skills/webgal-librarian/) 目录复制到 `~/.agents/skills/webgal-librarian`，保留其中的 `scripts/`、`references/` 和 `agents/`。
+1. 从仓库中把整个 [`skills/webgal-librarian`](https://github.com/yuri77521/webgal-mcp-public/tree/main/skills/webgal-librarian) 目录复制到 `~/.agents/skills/webgal-librarian`，保留其中的 `scripts/`、`references/` 和 `agents/`。
 2. 在 PowerShell 运行 `python --version` 确认版本。在新 Codex 对话中调用 `$webgal-librarian`，并提供素材库路径。可直接复制 [README 的接管示例](../README.md#用-librarian-管理共享素材库)。
 
-根 `INDEX.md` 链接到可手动编辑的 Markdown 分册。Creator 和 Editor 使用 Librarian 的有界搜索与本机项目选材记录，可直接从故事初选延续到表情替换。换一个对话也可以复用该项目的选材记录，例如沿用原服装和姿态，只换表情。字段、标签分隔符和相对路径写法见[索引格式](../skills/webgal-librarian/references/index-format.md)。
+根 `INDEX.md` 链接到可手动编辑的 Markdown 分册。Creator 和 Editor 使用 Librarian 的有界搜索与本机项目选材记录，可直接从故事初选延续到表情替换。换一个对话也可以复用该项目的选材记录，例如沿用原服装和姿态，只换表情。字段、标签分隔符和相对路径写法见[索引格式](https://github.com/yuri77521/webgal-mcp-public/blob/main/skills/webgal-librarian/references/index-format.md)。
 
 ## 本机配置
 
