@@ -17,7 +17,9 @@
 
 手点翻页曾在 4.6.7 默认 IMSS、1280×720 的同画布 PNG 中确认，具名人物移动后换表情时肩点连续，旁人留在原位。用户在 4.6.7 Terre 预览与导出、默认 IMSS、2560×1440 的场景实测，按住 Ctrl 经过 `changeFigureDiff` 时，先前 `setTransform` 设置的偏移和缩放可能回到 `position=(0,0)`、`scale=(1,1)`。
 
-对已变换的普通 PNG，用 `changeFigure` 带回原槽位和 ID，使用 `-duration=0 -exitDuration=0 -next`，紧接原有效变换的 `setTransform -duration=0 -keep -next`。用户在该场景以这两行替换差分后，手点和 Ctrl 快进均保持缩放与位置。[完整脚本示例](figure-and-composition.md#已变换的-png-换表情)
+对已变换的普通 PNG，用 `changeFigure` 带回原槽位和 ID，使用 `-duration=0 -next`，紧接原有效变换的 `setTransform -duration=0 -keep -next`。用户在该场景以两行换图替换差分后，手点和 Ctrl 快进均保持缩放与位置。[完整脚本示例](figure-and-composition.md#已变换的-png-换表情)
+
+4.6.7 的 `changeFigure` 在换图时会为新图登记 `exitDuration`，省略时取默认的 160 ms。`changeFigure:none` 跳过登记，沿用当前立绘的退场时长。换表情时须带回原有的自定义时长，后续退场要硬切时才用 `0`。[换图实现](https://github.com/OpenWebGAL/WebGAL/blob/4.6.7/packages/webgal/src/Core/gameScripts/changeFigure.ts) · [4.6.7 默认值](https://github.com/OpenWebGAL/WebGAL/blob/4.6.7/packages/webgal/src/Core/constants.ts)
 
 在 4.6.7 官方网页发行版中另用两组画布尺寸不同的合成 PNG 复核。默认模板、2560×1440 舞台、1280×720 浏览器视口中，Ctrl 快进经过原差分后，两张在场立绘的可见像素边界均改变。改用两行配方后，手点和 Ctrl 快进的换图前后边界均一致。
 

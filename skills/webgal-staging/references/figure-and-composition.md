@@ -21,12 +21,14 @@
 
 ### 已变换的 PNG 换表情
 
-4.6.7 在 Ctrl 快进经过 `changeFigureDiff` 时，已套用 `setTransform` 的静态立绘可能恢复默认位置和缩放。普通 PNG 单段靠近时，可用 `setTransform:{"position":{"x":-120}} -target=visitor -duration=240 -keep -next;`。等玩家翻过触发句的最后一页，在角色回应之前把换图与变换写成连续两行。下例假设该角色已经移到 `x=-120`，原有的 `y=140` 和 `scale=0.86` 也要保留。
+4.6.7 在 Ctrl 快进经过 `changeFigureDiff` 时，已套用 `setTransform` 的静态立绘可能恢复默认位置和缩放。普通 PNG 单段靠近时，可用 `setTransform:{"position":{"x":-120}} -target=visitor -duration=240 -keep -next;`。等玩家翻过触发句的最后一页，在角色回应之前把换图与变换写成连续两行。下例保留角色当前的 `x=-120`、`y=140`、`scale=0.86` 和原设的 600 ms 退场淡出。
 
 ```webgal
-changeFigure:smile.png -right -id=visitor -duration=0 -exitDuration=0 -next;
+changeFigure:smile.png -right -id=visitor -duration=0 -exitDuration=600 -next;
 setTransform:{"position":{"x":-120,"y":140},"scale":{"x":0.86,"y":0.86}} -target=visitor -duration=0 -keep -next;
 ```
+
+`-duration=0` 让新表情立即出现。换图时照抄当前立绘的 `-exitDuration`。原来使用默认时长时可继续省略。计划让角色之后硬切退场时才设为 `0`。后续的 `changeFigure:none` 使用换图时登记的退场时长。
 
 示例数值换成目标此刻的有效 `position`、`scale` 及其他仍需保留的变换值。有自定义层级或混合模式时，也在 `changeFigure` 中补回。具名立绘保留当前槽位与 ID。匿名立绘沿用原槽位、以 `fig-left`、`fig-center` 或 `fig-right` 为变换目标，原来省略居中参数时继续省略。两条命令都保留 `-next`，让换图和恢复变换在同一个对白间隙完成。同一换图有 `-when` 条件时，在两条命令上使用相同条件。[4.6.7 相容性](engine-compatibility.md#静态图片差分与-ctrl-快进)
 
