@@ -10,6 +10,9 @@
   "files": [
     "dist",
     "README.md",
+    "README.zh-TW.md",
+    "README.en.md",
+    "README.ja.md",
     "CLA.md",
     "CONTRIBUTING.md",
     "THIRD_PARTY_NOTICES.md",

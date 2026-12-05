@@ -1,6 +1,6 @@
 # webgal-mcp 工具参考
 
-第一次使用请先看 [README 快速上手](../README.md#快速上手)。如果你想从文章开始创作，见 [Creator Skill 用法](../README.md#用-creator-skill-把文章做成短篇)。本页说明工具、路径和写入限制。
+第一次使用请先看 [README 快速上手](../README.md#傻瓜式安装让-ai-自己帮你装推荐)。如果你想从文章开始创作，见 [Creator Skill 用法](../README.md#1-把一篇文章变成短篇视觉小说创作助手-creator)。本页说明工具、路径和写入限制。
 
 ## 环境要求与验证版本
 
@@ -46,7 +46,7 @@ npm run build
 普通素材管理与离线查询需要 Python 3.10 或更高版本。首次为 Live2D 建档或刷新模型信息，另需安装 MCP 并登记模型素材目录。
 
 1. 从仓库中把整个 [`skills/webgal-librarian`](https://github.com/yuri77521/webgal-mcp-public/tree/main/skills/webgal-librarian) 目录复制到 `~/.agents/skills/webgal-librarian`，保留其中的 `scripts/`、`references/` 和 `agents/`。
-2. 在 PowerShell 运行 `python --version` 确认版本。在新 Codex 对话中调用 `$webgal-librarian`，并提供素材库路径。可直接复制 [README 的接管示例](../README.md#用-librarian-管理共享素材库)。
+2. 在 PowerShell 运行 `python --version` 确认版本。在新 Codex 对话中调用 `$webgal-librarian`，并提供素材库路径。可直接复制 [README 的接管示例](../README.md#3-给杂乱的素材库建目录找配乐素材管理员-librarian)。
 
 根 `INDEX.md` 链接到可手动编辑的 Markdown 分册。Creator 和 Editor 使用 Librarian 的有界搜索与本机项目选材记录，可直接从故事初选延续到表情替换。换一个对话也可以复用该项目的选材记录，例如沿用原服装和姿态，只换表情。字段、标签分隔符和相对路径写法见[索引格式](https://github.com/yuri77521/webgal-mcp-public/blob/main/skills/webgal-librarian/references/index-format.md)。
 
