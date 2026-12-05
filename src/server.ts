@@ -1,5 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
+import packageInfo from '../package.json' with { type: 'json' };
 import { publicError, AppError } from './errors.js';
 import { ReadService, ASSET_DIRS } from './service.js';
 import { PROJECT_SCAN_LIMITS } from './project-scan.js';
@@ -42,7 +43,7 @@ export function createServer(config: AppConfig, options: WriteToolOptions = {}) 
   const writeToolsEnabled = Boolean(options.stateRoot);
   const firstBuildEnabled = writeToolsEnabled && Boolean(config.firstBuild);
   const server = new McpServer(
-    { name: 'webgal-mcp', version: '0.3.0' },
+    { name: packageInfo.name, version: packageInfo.version },
     { instructions: serverInstructions(writeToolsEnabled, firstBuildEnabled) },
   );
   const service = new ReadService(config);

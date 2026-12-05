@@ -57,7 +57,7 @@ npm run build
 }
 ```
 
-把需要的 [Skill 目录](../skills/) 整个复制到工作区的 `.agents/skills/`，保留 `SKILL.md`、随附脚本和参考文件。Creator、Editor 和 Librarian 的目录分别为 `webgal-creator`、`webgal-editor`、`webgal-librarian`。若要编排模型演出或检查分镜，再把 `webgal-live2d`、`webgal-staging` 放在同一层。
+把需要的 [Skill 目录](https://github.com/yuri77521/webgal-mcp-public/tree/main/skills) 整个复制到工作区的 `.agents/skills/`，保留 `SKILL.md`、随附脚本和参考文件。Creator、Editor 和 Librarian 的目录分别为 `webgal-creator`、`webgal-editor`、`webgal-librarian`。若要编排模型演出或检查分镜，再把 `webgal-live2d`、`webgal-staging` 放在同一层。
 
 在该项目的 App 对话里粘贴这条只读检查指令。
 

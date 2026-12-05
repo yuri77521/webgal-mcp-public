@@ -4,17 +4,20 @@
 
 Once the user approves the Markdown, derive an asset list from that exact story revision. Cover backgrounds and cover art, important characters' portraits and expressions, BGM, ambience, one-shot sounds, and visual effects that affect staging. For each item, state what it is, where or how it will be used, and whether it is required or optional. A cue may be intentionally absent when the story calls for it.
 
-把剧本已标出的反应和回场用到的表情一并列入素材需求。普通 PNG 优先选同服装、同姿势且留边对齐的差分；使用 Live2D 时核对当前模型已登记的表情。缺少合适表情时，按本节的素材缺口流程说明影响和可用备选。叙事明确要求的暂时退场按演出记录执行。
+把剧本已标出的反应、回场和姿态变化按节拍列入素材需求。普通 PNG 的纯表情变化选同角色、服装、姿势及留边对齐的差分；新节拍要表现转身、回头或低头等动作时，在同角色、同服装下按演出意图另选姿态。使用 Live2D 时核对当前模型已登记的表情或动作。缺少合适素材时，按本节的素材缺口流程说明影响和可用备选。叙事明确要求的暂时退场按演出记录执行。
 
 Before looking for assets or starting related subagents, confirm the permitted sources. Ask about generation or external search only if relevant to an unresolved need or requested by the user. Put the asset list in the first message asking about sources. Invite the user to mark which items they will provide and which may be selected from `res` when both are available. Keep this as one grouped request. Use any source choices the user already made for the items they cover. With an exclusive root such as `res`, keep selection, reads for discovery, and delegated searches inside that root. Check resolved paths and exclude links that lead outside. Keep derivatives in authorized staging and derive them only from permitted assets when the user allows processing. If the allowed source lacks an item, explain the gap and offer authorized alternatives or a scope decision.
 
-**共享素材库选材。** 剧本确认前只处理文章和选角。确认后，有库根就直接调用同级 `webgal-librarian/scripts/library.py`。角色分组使用**演员的素材名**，例如「林由小仓朝日出演、服装08、姿态01，平静地说」可直接执行：
+**共享素材库选材。** 剧本确认前只处理文章和选角。确认后，有库根就直接调用同级 `webgal-librarian/scripts/library.py`。角色分组使用**演员的素材名**。例如，林由小仓朝日出演，当前穿服装08，索引标记为姿态01：
 
 ```powershell
-python "$tool" search "$lib" --type 立绘 --group 小仓朝日 --require 服装08 --require 姿态01 --term 平静 --fallback 安静
+# 只换笑脸，保留已核实的原姿态
+python "$tool" search "$lib" --type 立绘 --group 小仓朝日 --require 服装08 --require 姿态01 --term 微笑 --term 笑脸
+# 转身望向窗外，按新节拍搜索朝向
+python "$tool" search "$lib" --type 立绘 --group 小仓朝日 --require 服装08 --term 转身 --term 望向窗外 --term 侧身 --term 背身
 ```
 
-每项需求一次命令，把近义词和备用词合在一起；返回结果含原样路径和表情描述，有合适项即选。仅用户主动要求查看更多时翻页。不要先列素材目录、读 INDEX 或分册、遍历偏移量、循环调用 search/show。缺少依据才按路径 show 最终入围项。最多两轮（含脚本自动备用查询），不足则报告缺口。按[项目交接约定](../../webgal-librarian/references/project-handoff.md)复用或绑定库根并记下选材。来源与授权各自只在用户明确要求时读取。
+按 [Librarian 的有界选材规则](../../webgal-librarian/SKILL.md#按情境找素材)判断候选及是否用剩余一轮补查或翻页。按[项目交接约定](../../webgal-librarian/references/project-handoff.md)绑定或复用库根，按场景和具体节拍记下选材。新节拍重新判断原素材是否合适。
 
 When project assets are within scope, use `asset_list` for the relevant pages. Inspect shortlisted unfamiliar images and sounds for actual fit. A file name, a starter asset, or a successful reference check alone does not establish suitability or usage rights.
 
@@ -32,7 +35,7 @@ Keep the reviewed story revision, grouped asset decision, coverage, and any acce
 
 ## Prepare files and cues
 
-多角色同框时，按[多角色 PNG 比例](../../webgal-staging/references/figure-and-composition.md#多角色同框的-png-比例)用画布尺寸及可见人物的像素尺寸校准初始缩放。已套用 `setTransform` 的静态立绘按[连续两行配方](../../webgal-staging/references/figure-and-composition.md#已变换的-png-换表情)换表情，保留当时的站位和缩放。
+多角色同框时，按[多角色 PNG 比例](../../webgal-staging/references/figure-and-composition.md#多角色同框的-png-比例)用画布尺寸及可见人物的像素尺寸校准初始缩放。已套用 `setTransform` 的静态立绘按[连续两行配方](../../webgal-staging/references/figure-and-composition.md#已变换的-png-换表情)换表情，保留当时的站位和缩放。切换姿态时按[新姿态的构图检查](../../webgal-staging/references/figure-and-composition.md#常用编排)复核比例、留边和站位，并预览触发前后。
 
 Prepare new files in the registered asset source outside the game. Inspect exact file hashes with `asset_source_inspect` and include the revision in the proposed `import_asset` operation in `change_plan`. Use new target names and known existing parent directories. Reuse verified identical assets by reference. Plan licensed cover/background imports and supported title/config fields together with `edit_config` based on `project_inspect.configRevision`. The draft references staged assets; game imports take effect only through `change_apply`, after the Terre handoff, formal plan, and separate user approval in that order. Run the [batch preflight](sync-and-handoff.md#batch-preflight) before planning and validate each accepted batch.
 

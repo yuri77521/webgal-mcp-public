@@ -24,7 +24,7 @@ npm run build
 
 如需验证 Live2D 模型整包导入，请按 [工具参考](tool-reference.md#live2d-模型与演出) 在 Windows 标准位置安装 PowerShell 7（`C:\Program Files\PowerShell\7\pwsh.exe`），或在 Linux 上准备好 Python 3（`python3`）与支持 `renameat2(RENAME_NOREPLACE)` 的内核/文件系统。
 
-需要演出参考时，将 [webgal-staging](../skills/webgal-staging/) 整个目录与所用 Creator 或 Editor 一起放在项目的 `.agents/skills/` 下，保留目录名。DSH 从当前任务所需的参考页读取；普通文本编辑可单独安装 Editor。
+需要演出参考时，将 [webgal-staging](https://github.com/yuri77521/webgal-mcp-public/tree/main/skills/webgal-staging) 整个目录与所用 Creator 或 Editor 一起放在项目的 `.agents/skills/` 下，保留目录名。DSH 从当前任务所需的参考页读取；普通文本编辑可单独安装 Editor。
 
 ## 接入方式
 
@@ -154,7 +154,7 @@ $repo = (Get-Location).Path.Replace('\', '/')
 
 ### 已完成的自动化契约验证（Vitest）
 
-仓库内 [test/dsh-compat.test.ts](../test/dsh-compat.test.ts) 使用 `@modelcontextprotocol/client` 与本地 Terre 契约桩，自动化覆盖了以下与 `dsh` 相关的协议和运行时行为：
+仓库内 [test/dsh-compat.test.ts](https://github.com/yuri77521/webgal-mcp-public/blob/main/test/dsh-compat.test.ts) 使用 `@modelcontextprotocol/client` 与本地 Terre 契约桩，自动化覆盖了以下与 `dsh` 相关的协议和运行时行为：
 
 - 只读与写入模式均返回非空、受控长度（`<= 2 KiB`，远低于 `dsh-mcp-client` 的 32,768 B 上限）且不含本机路径的 MCP `instructions`。
 - 模拟 `dsh` `stdio` 探针（`initialize → listTools → 立即关闭`）不会创建或写入 `--state-root`、不留锁、`stderr` 为空且干净退出；随后正式拉起可正常读写。
