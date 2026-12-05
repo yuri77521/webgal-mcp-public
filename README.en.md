@@ -71,12 +71,12 @@ The AI will check your setup, download the tool, and ask where your test project
 After restarting your AI app, send this message (if you gave your test project a different ID, replace `my-game` with yours):
 
 ```text
-Please check if my test project my-game can be read properly. If it can, read out the first line of dialogue in the opening file (start.txt). If that file isn't there, list the available scenes so I can pick one. Keep everything read-only—don't change any files.
+Use webgal-mcp's webgal_status to check my test project my-game. If the project files are readable, use scene_read to read the first line of dialogue in start.txt. If that file is missing, use scene_list to show me the available scenes. Report the actual MCP results and leave all files unchanged.
 ```
 
-If the AI reads back the line of dialogue you just saved in Terre, **you're all set!**
+The **MCP connection is working** when `webgal_status` reports the project files are readable and `scene_read` returns the dialogue you saved in Terre.
 
-> You are now in the default **read-only mode**: the AI can read your script and assets, but it has zero permission to modify or delete your files, so you can explore safely.
+> In its default **read-only mode**, `webgal-mcp` provides only tools that read and inspect files. Other tools in your AI client, such as its terminal or file editor, have their own permissions.
 
 ### Ready to let the AI actually edit files later? (Enable Write Mode)
 
@@ -130,11 +130,11 @@ When starting a brand-new project from scratch, you can also use the isolated fi
 
 If you only want to organize images and audio, you can install Librarian on its own—and even define custom categories like avatars. See [Standalone Librarian Setup](docs/tool-reference.md#单独安装-librarian) and [Category Configuration](https://github.com/yuri77521/webgal-mcp-public/blob/main/skills/webgal-librarian/references/index-format.md).
 
-### Why you don't have to worry about AI messing up your game
+### How webgal-mcp protects project files
 
 `webgal-mcp` comes with a built-in "preview first, hand off before writing" safeguard:
 
-1. **Read-only by default**: Right after setup, the AI can only look—it cannot change anything.
+1. **Read-only by default.** Without `--state-root`, `webgal-mcp` provides no write tools.
 2. **Preview drafts first**: Even with write mode on, the AI always shows you a draft of the planned edits first.
 3. **Save and close Terre before handoff**: To prevent overwriting unsaved work, you save and close the project's editor tabs in Terre first, then explicitly tell the AI it's safe to proceed.
 4. **Final confirmation & automatic backups**: You give a separate approval for the final plan, and the tool automatically backs up original files to a separate state folder before touching anything.
@@ -154,22 +154,20 @@ If you only want to organize images and audio, you can install Librarian on its 
 
 ## Copyright & Licensing
 
-### 1. Current License Status (v1.0 Migration Preview)
+### 1. Project License
 
-> **Important: This is a v1.0 license migration review candidate. The new license is not yet in effect.**
+- Starting with the official `v1.0.0` release, the covered original `webgal-mcp` code uses the **GNU Affero General Public License, version 3 or (at your option) any later version** (SPDX **AGPL-3.0-or-later**).
+- Historical source snapshots before `v1.0.0` remain available under the **PolyForm Noncommercial 1.0.0** license supplied with them. See the [v1.0 license migration record](docs/license-migration.md).
 
-- Once the migration is formally approved, the covered original `webgal-mcp` code is intended to be released under the **GNU Affero General Public License, Version 3 or (at your option) any later version** (SPDX identifier: **AGPL-3.0-or-later**).
-- Previously released versions remain governed by the **PolyForm Noncommercial 1.0.0** license in effect at the time of their release. See the [v1.0 License Migration Review](docs/license-migration.md) for details.
-
-Upon approval of the migration, the webgal-mcp code covered by it is licensed under the GNU Affero General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+The original webgal-mcp code in the v1.0.0 release is licensed under the GNU Affero General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
 ### 2. Copyright & Usage Rules in Plain English
 
 - **Copyright ownership**: Copyright in the original `webgal-mcp` code belongs to the project maintainer (`yuri77521`) and respective contributors.
 - **You keep the copyright to your own games**: Using `webgal-mcp` to help create your visual novel does **not** make your game open-source or subject to the AGPL. Your scripts, original artwork, and audio remain yours under whatever terms you choose.
-- **Is it free to use, including commercially?** Once AGPL takes effect, you may use the tool for free—including for commercial game projects—as long as you comply with its terms. Regular users who simply download and run the tool do **not** need to sign any Contributor License Agreement (CLA). For older versions, check the license included with that release.
+- **Can I use it for free or commercially?** You can use `v1.0.0` for commercial game development under the AGPL terms. Downloading and using the tool requires no CLA. For older versions, see the license included with that version.
 - **Can I modify or redistribute this tool?** AGPL allows you to modify and share the tool. However, if you distribute copies (or modified versions), or run a modified version as a network service that others interact with remotely, you must keep copyright/license notices intact and provide corresponding source code where required. Please refer to the full text of [LICENSE](LICENSE) (especially Sections 4–6 and Section 13).
-- **Want to contribute code or docs?** The Contributor License Agreement (`webgal-mcp CLA 1.0`, adapted from Harmony HA-CLA-I using Option Five) is currently a review candidate. Once formally activated, individual contributors submitting pull requests sign it privately via email as outlined in the guide. Contributors retain copyright in their contributions while granting the maintainer rights to relicense (including under proprietary/commercial terms), conditioned on also offering each contribution under the project license in effect on its submission date. See [Contributing Guide](CONTRIBUTING.md) and the [Draft CLA](CLA.md).
+- **Want to contribute code or docs?** Starting with the official `v1.0.0` release, individual contributors follow the private email signing process for `webgal-mcp CLA 1.0`. It is based on Harmony HA-CLA-I and uses Option Five. Contributors retain copyright. The maintainer may relicense contributions included in the project, including under proprietary or commercial terms, and agrees to also offer each contribution under the license in effect for the project on its actual submission date. See the [contributing guide](CONTRIBUTING.md) and [CLA](CLA.md).
 
 ### 3. Third-Party Software, Libraries & Assets
 

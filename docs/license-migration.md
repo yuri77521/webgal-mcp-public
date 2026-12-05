@@ -1,6 +1,6 @@
-# v1.0 授权迁移审阅
+# v1.0 授权迁移记录
 
-**状态：本地审阅候选，迁移与 CLA 尚未正式启用。** 候选声明选择 `AGPL-3.0-or-later`。审阅基线为 [公开 main 的 2980bf1](https://github.com/yuri77521/webgal-mcp-public/commit/2980bf14fb55fa18d22c3fad0b6e60dd75a7ac55)，其中本项目采用 [PolyForm Noncommercial 1.0.0](https://github.com/yuri77521/webgal-mcp-public/blob/2980bf14fb55fa18d22c3fad0b6e60dd75a7ac55/LICENSE)。公开历史从 [8bb964d](https://github.com/yuri77521/webgal-mcp-public/commit/8bb964d8ce0b86a6b314c054c646d200fab3e095) 起采用该许可。已取得的历史版本按当时的许可证使用。
+纳入迁移范围的项目原创代码随正式发布的 `v1.0.0` 采用 `AGPL-3.0-or-later`。迁移前的基线为 [公开 main 的 2980bf1](https://github.com/yuri77521/webgal-mcp-public/commit/2980bf14fb55fa18d22c3fad0b6e60dd75a7ac55)，其中本项目采用 [PolyForm Noncommercial 1.0.0](https://github.com/yuri77521/webgal-mcp-public/blob/2980bf14fb55fa18d22c3fad0b6e60dd75a7ac55/LICENSE)。公开历史从 [8bb964d](https://github.com/yuri77521/webgal-mcp-public/commit/8bb964d8ce0b86a6b314c054c646d200fab3e095) 起采用该许可。已取得的历史版本按当时的许可证使用。
 
 ## 旧贡献核对
 
@@ -16,12 +16,10 @@
 
 如已有有效签署件，先核对真实签署人、授予对象、条款、版本、签署记录及涵盖的 PR / commit。若 CLA 已覆盖相关旧贡献，且授权足以按 AGPL-3.0-or-later 发布，就可以使用该证据。在行使 Option Five 时，继续兑现按实际提交当天许可证提供这笔贡献的承诺，包括提交时适用 PolyForm 的贡献。若证据不足，可取得足够的授权，或在发布树中排除仍未确认的贡献及未获授权的衍生部分，并复核替代实现和分发内容。
 
-## 待确认事项
+## 贡献者协议
 
-| 尚待完成 | 需要的证据或操作 |
-| --- | --- |
-| 启用正式 CLA | 由 `yuri77521` 在私人签署件中填真实姓名，让贡献者在签署前核对。协议版本已定为 `webgal-mcp CLA 1.0`。启用时记录正式正文对应的提交号或 SHA-256，按[签署流程](../CONTRIBUTING.md#签署和记录)交换和保存双方签署件。 |
+自 `v1.0.0` 正式发布起，本项目采用 [webgal-mcp CLA 1.0](../CLA.md)。`yuri77521` 在私人签署件中填写真实姓名并在签署前告知贡献者。签署件注明所用正文的提交号或 SHA-256，双方按[签署流程](../CONTRIBUTING.md#签署和记录)交换并保存签署件。
 
 ## 核对发布产物
 
-正式发版前，确认候选中的权利范围和状态与最终 Git tag 一致，并从该 tag 生成源码包。核对包内 [LICENSE](../LICENSE)、项目授权声明与[第三方声明](../THIRD_PARTY_NOTICES.md)。游戏导出、Trace、测试用本地素材以及含依赖的附件均需单独核对。若分发编译后的程序，应按 AGPL 的相应条款提供对应的源代码。
+正式发版前，确认发布包的授权声明与最终 Git tag 一致，并从该 tag 生成源码包。核对包内 [LICENSE](../LICENSE)、项目授权声明与[第三方声明](../THIRD_PARTY_NOTICES.md)。游戏导出、Trace、测试用本地素材以及含依赖的附件均需单独核对。若分发编译后的程序，应按 AGPL 的相应条款提供对应的源代码。

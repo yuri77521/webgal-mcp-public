@@ -71,12 +71,12 @@ AI 会自己检查环境、下载工具，并向你询问测试工程的文件�
 重开 AI 软件后，把下面这句话发给它（如果你的测试工程取了别的名字，把 `my-game` 换成你的工程代号）：
 
 ```text
-请帮我检查一下 my-game 这个测试工程能不能正常读取。如果能读到，请念出开场文件（start.txt）里的第一句对白；如果找不到这个文件，就列出工程里有哪些场景让我选。全程只看不改。
+请用 webgal-mcp 的 webgal_status 检查测试工程 my-game。如果工程可读，请用 scene_read 读出 start.txt 的第一句对白。如果文件不存在，请用 scene_list 列出场景让我选。请报告 MCP 的实际结果，全程只读，不修改文件。
 ```
 
-只要 AI 顺利念出了你刚才在 Terre 里保存的那句对白，就说明**安装成功了！**
+如果 `webgal_status` 报告工程可读，且 `scene_read` 返回刚才在 Terre 保存的对白，就说明 **MCP 连接成功**。
 
-> 此时处于默认的**只读模式**：AI 只能看你的剧本和素材，完全没有权限修改或删除你的文件，可以放心试用。
+> 默认的**只读模式**下，`webgal-mcp` 只提供读取和检查工具。AI 客户端的终端、文件编辑器等其他工具各有自己的权限。
 
 ### 以后想让 AI 真正帮你改文件？（开启写入模式）
 
@@ -130,11 +130,11 @@ npm run build
 
 只整理图片和音频时，也可以单独使用素材管理员，还能自定义头像等分类。详见 [单独安装 Librarian](docs/tool-reference.md#单独安装-librarian) 与 [分类配置说明](https://github.com/yuri77521/webgal-mcp-public/blob/main/skills/webgal-librarian/references/index-format.md)。
 
-### 为什么不用担心 AI 乱改你的游戏？
+### webgal-mcp 如何保护工程文件
 
 `webgal-mcp` 内置了一套“先看再改、改前交接”的保护机制：
 
-1. **默认只能看，不能改**：刚装好时完全是只读的。
+1. **默认只读。** 未配置 `--state-root` 时，`webgal-mcp` 不提供写入工具。
 2. **先出预览草案**：开启写入模式后，AI 每次动手前都会先给你看打算改哪里。
 3. **你先保存并关掉 Terre 编辑页**：防止你在 Terre 里写到一半的内容被覆盖，确认保存并关掉页面后，再告诉 AI “可以改了”。
 4. **再次确认并自动留备份**：正式写入前还会让你单独点头一次，动手前会自动把原文件备份到独立的状态文件夹里。
@@ -154,22 +154,20 @@ npm run build
 
 ## 版权与授权声明
 
-### 1. 本项目当前授权状态（v1.0 迁移预览）
+### 1. 项目授权
 
-> **重要提示：当前为 v1.0 授权迁移候选版本，新许可尚未正式生效。**
+- 自正式发布的 `v1.0.0` 起，纳入迁移范围的 `webgal-mcp` 原创代码采用 **GNU Affero General Public License 第 3 版或（由你选择）任何后续版本**（SPDX：**AGPL-3.0-or-later**）。
+- `v1.0.0` 之前的历史源码继续按当时所附的 **PolyForm Noncommercial 1.0.0** 许可使用。[v1.0 授权迁移记录](docs/license-migration.md)
 
-- 迁移正式确认后，纳入范围的 `webgal-mcp` 原创代码拟采用 **GNU Affero General Public License 第 3 版或（由你选择）任何后续版本** 发布（SPDX 标识：**AGPL-3.0-or-later**）。
-- 此前已经发布的历史版本，继续按当时所附的 **PolyForm Noncommercial 1.0.0** 许可使用。详细迁移记录见 [v1.0 授权迁移审阅](docs/license-migration.md)。
-
-Upon approval of the migration, the webgal-mcp code covered by it is licensed under the GNU Affero General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+The original webgal-mcp code in the v1.0.0 release is licensed under the GNU Affero General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
 
 ### 2. 白话看懂版权与使用规则
 
 - **版权归属**：`webgal-mcp` 原创代码的著作权归项目维护者（`yuri77521`）及对应贡献者所有。
 - **你做出来的游戏版权归你自己**：用本工具辅助创作视觉小说，**不会**让你的作品自动变成开源软件或受到 AGPL 约束。你的剧本、原创美术和音频仍按你自己的版权条款处理。
-- **能不能免费用 / 商用？** AGPL 正式生效后，遵守许可证条款即可免费使用（包括用于商业游戏的开发制作）。普通下载和使用本工具的人**不需要**签署任何贡献者协议（CLA）。历史版本的商用限制请以对应版本的许可证为准。
+- **能不能免费用 / 商用？** 遵守 AGPL 条款即可使用 `v1.0.0`，包括用于商业游戏开发。下载和使用本工具无需签署 CLA。历史版本的商用范围以各自的许可证为准。
 - **能不能修改或二次分发本工具？** AGPL 允许修改和分享本工具。但如果你把本工具（或你的修改版）分发给别人，或者把修改版部署成网络服务让他人通过网络交互使用，需按 AGPL 条款保留版权与许可声明，并在适用时免费提供对应的源代码。具体条款请以 [LICENSE](LICENSE) 原文为准（特别是第 4–6 条与第 13 条）。
-- **想给本项目贡献代码或文档？** 贡献者协议（`webgal-mcp CLA 1.0`，基于 Harmony HA-CLA-I，采用 Option Five）目前为审阅候选。正式启用后，提交合并请求的个人贡献者需按指南通过私人邮件完成签署；贡献者仍保留自己作品的著作权，同时允许维护者另行授权（含闭源商业授权），维护者亦承诺按该贡献提交当天项目适用的许可证提供该贡献。详见 [贡献指南及中文摘要](CONTRIBUTING.md) 与 [CLA 正文候选](CLA.md)。
+- **想给本项目贡献代码或文档？** 自 `v1.0.0` 正式发布起，个人贡献者按指南通过私人邮件签署 `webgal-mcp CLA 1.0`。协议基于 Harmony HA-CLA-I，采用 Option Five。贡献者保留著作权。维护者可为纳入项目的贡献另行授权，包括闭源商业授权，并承诺同时按各笔贡献实际提交当天适用的许可证提供该贡献。[贡献指南及中文摘要](CONTRIBUTING.md) · [CLA 正文](CLA.md)
 
 ### 3. 第三方软件、开源库与素材声明
 
