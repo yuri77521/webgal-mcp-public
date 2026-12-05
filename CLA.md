@@ -2,7 +2,7 @@
 
 > **Draft for review only.** The project has not activated this CLA. The maintainer provides the final agreement, with the recipient identified by legal name, through the [private signing process](CONTRIBUTING.md#签署和记录).
 
-Based on HA-CLA-I Version 1.0 (July 4, 2011). Project draft revision 2.
+**webgal-mcp CLA 1.0** (review candidate), based on HA-CLA-I Version 1.0 (July 4, 2011).
 
 Thank you for your interest in contributing to webgal-mcp (repository: yuri77521/webgal-mcp-public). "We" or "Us" means the individual maintainer of webgal-mcp using the GitHub account `yuri77521`, whose legal name appears in the **Us** signature block of the final agreement provided to You before signing. This contributor agreement ("Agreement") documents the rights granted by contributors to Us. To make this document effective, please sign it and email it to Us at [yuri77521@gmail.com](mailto:yuri77521@gmail.com), following the [private signing instructions](CONTRIBUTING.md#签署和记录). This is a legally binding document, so please read it carefully before agreeing to it. This Agreement covers only the webgal-mcp project in the repository identified above.
 
