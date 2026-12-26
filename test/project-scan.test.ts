@@ -24,9 +24,17 @@ async function file(relative: string, contents: string | Uint8Array) {
   await writeFile(path, contents);
 }
 
+function makeOgg(bytes: number): Buffer {
+  const buf = Buffer.alloc(bytes);
+  if (bytes >= 4) {
+    buf.write('OggS', 0, 'ascii');
+  }
+  return buf;
+}
+
 it('checks existing Chinese scene and asset paths without following a cycle', async () => {
   await file('game/background/大厅.png', '');
-  await file('game/bgm/开场.ogg', '');
+  await file('game/bgm/开场.ogg', makeOgg(4096));
   await file('game/scene/start.txt', 'changeBg:大厅.png;\nbgm:开场.ogg;\nchangeScene:章节/回到开场.txt;\n');
   await file('game/scene/章节/回到开场.txt', 'changeScene:start.txt;\n');
 
@@ -142,4 +150,41 @@ it('marks truncated issue details and preserves the next scene position under th
   expect(report.scenes[0].issues.length).toBeLessThan(310);
   expect(Buffer.byteLength(JSON.stringify(report.scenes))).toBeLessThanOrEqual(PROJECT_SCAN_LIMITS.detailBytes);
   expect(report.scope).toMatchObject({ firstRemainingPath: 'b.txt', nextStartAfter: 'a.txt', remainingScenes: 1 });
+});
+
+it('surfaces v1.3.1 audio, flag, and figure-diff warnings without marking scene incomplete', async () => {
+  await file('game/vocal/small.ogg', makeOgg(3650));
+  await file('game/bgm/corrupt.ogg', Buffer.from('not-an-ogg-header'));
+  await file('game/figure/alice.png', '');
+  await file('game/scene/start.txt', [
+    'Asahi:Hi -small.ogg;',
+    'bgm:corrupt.ogg;',
+    'changeBg:none -entter=fadeIn;',
+    'setTransform:{} -target=alice -duration=0 -keep -next;',
+    'changeFigureDiff:alice.png -id=alice -next;',
+  ].join('\n'));
+
+  const report = await service.scan('test', {});
+  expect(report.complete).toBe(true);
+  expect(report.scenes[0].status).toBe('checked');
+  expect(report.scenes[0].issues).toEqual(expect.arrayContaining([
+    expect.objectContaining({ category: 'warning', reason: 'UNKNOWN_OPTION_FLAG', line: 1 }),
+    expect.objectContaining({ category: 'warning', reason: 'SUSPICIOUSLY_SMALL_AUDIO', kind: 'vocal', target: 'game/vocal/small.ogg', line: 1 }),
+    expect.objectContaining({ category: 'warning', reason: 'INVALID_AUDIO_HEADER', kind: 'bgm', target: 'game/bgm/corrupt.ogg', line: 2 }),
+    expect.objectContaining({ category: 'warning', reason: 'UNKNOWN_OPTION_FLAG', line: 3 }),
+    expect.objectContaining({ category: 'warning', reason: 'FIGURE_DIFF_TRANSFORM_RESET_RISK', kind: 'figure', line: 5 }),
+  ]));
+  expect(report.scenes[0].issues.some((issue) => issue.reason === 'none')).toBe(false);
+
+  const withInfo = await scanProject({ id: 'test', root }, { includeInfo: true }, async (relative) => {
+    try {
+      const { stat } = await import('node:fs/promises');
+      return (await stat(join(root, relative))).isFile();
+    } catch {
+      return false;
+    }
+  });
+  expect(withInfo.scenes[0].issues).toEqual(expect.arrayContaining([
+    expect.objectContaining({ category: 'unverified', reason: 'none', line: 3 }),
+  ]));
 });

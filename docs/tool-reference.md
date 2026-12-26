@@ -177,11 +177,12 @@ CLI 通过 stdio（标准输入输出）与客户端通信。直接在终端启�
 | `webgal_status` | 传入 `projectId` 检查本机工程、Terre 连接和工程映射，并给出下一步操作 |
 | `project_list` | 只列本地配置登记的工程 |
 | `project_inspect` | 工程类型、入口、配置摘要、Terre 映射核对 |
-| `project_scan` | 检查已保存场景中的本机引用，报告缺失项、未验证项和扫描范围 |
+| `project_scan` | 检查已保存场景中的本机引用与静态警告（未知参数、异常音档、`changeFigureDiff` 变换重置风险），报告缺失项、未验证项和扫描范围；可选 `includeInfo: true` 显示 `REFERENCE_NONE` |
 | `scene_list` | 递归列出场景并分页；返回路径相对于 `game/scene` |
 | `scene_read` | UTF-8 原文、原始字节 SHA-256、BOM 和换行信息 |
-| `scene_validate` | 解析磁盘或候选文本，检查静态引用；不执行脚本、不下载 URL |
+| `scene_validate` | 解析磁盘或候选文本，检查静态引用、未知选项参数（`UNKNOWN_OPTION_FLAG`）、音档标头/体积极小异常（`INVALID_AUDIO_HEADER` / `SUSPICIOUSLY_SMALL_AUDIO`）与 `changeFigureDiff` 风险（`FIGURE_DIFF_TRANSFORM_RESET_RISK`）；默认省略 `REFERENCE_NONE`，传 `includeInfo: true` 可查看 |
 | `asset_list` | 列出背景、立绘、BGM、语音、视频、动画目录的既有文件元数据 |
+| `asset_inspect` | 只读查询最多 32 个本机工程（`projectId` + `kind`）或素材源（`sourceId`）文件元数据：大小、SHA-256、PNG/JPEG/WebP 尺寸、PNG 非透明 `contentBBox`/`heightRatio`（可选 `computeAlphaBBox`，默认 `true`），以及 OGG(Vorbis/Opus)/WAV/FLAC/MP3 时长 `durationSec` |
 | `asset_unused` | 跨已保存场景、`game/config.txt` 及已引用 Live2D 模型包检查未被引用的本机媒体素材（只读、有界：`maxItems: 100`、`maxHashedBytes: 128 MiB`、`maxSingleFileBytes: 100 MiB`、`timeMs: 5000`）；删除前先核对 `coverage` |
 | `live2d_model_discover` | 在登记的素材目录内查找模型入口，比较候选及缺失的基础文件 |
 | `live2d_model_inspect` | 按入口内容检查 Cubism 2 或标准 `.model3.json` 的依赖，区分动作组、组内成员和表情 |
@@ -274,7 +275,7 @@ node dist/cli.js --config webgal-mcp.local.json --state-root "<absolute-private-
 - 会话/恢复的 `paths` 为工程相对路径，例如 `game/scene/start.txt`、`game/config.txt`；`write_session_begin` 也可传入纯素材目录前缀 `pathPrefixes`（例如 `game/vocal/*`），单会话内可顺序提交多批 `change_plan` → `change_apply`，`write_session_end` 会汇总全部批次。
 - `create_scene` / `edit_scene` 的 path 相对于 `game/scene`；创建内容由 text 提供，编辑支持三种互斥模式之一：UTF-16 半开范围 `edits`（`{start,end,text}`，不计文件头 BOM，按原文排序不重叠且不切断 emoji）、唯一文本替换 `replaceEdits`（`{target,replacement,occurrence?}`，其中 `occurrence` 仅接受 `"unique"`；目标不存在报 `EDIT_TARGET_NOT_FOUND`、多重匹配报 `EDIT_TARGET_AMBIGUOUS`）或行号范围替换 `lineEdits`（`{startLine,endLine,text}`，1-indexed，保留既有行尾，故 `text` 不要自带结尾换行以避免双换行，空 `text` 整行删除不留空行）。`EDIT_OVERLAP` 同时适用于 `replaceEdits` 与 `lineEdits`；上述三类编辑定位错误均以 `committable: false`、`planId: null` 和 error 诊断返回，不会抛弃草案或修改磁盘。所有模式均保留原文件 CRLF/LF 行尾与 BOM。
 - `import_asset`（仅新建）、`replace_asset`（替换既有文件，须提供 `expectedTargetRevision`；内容相同时返回 `NOOP_IDENTICAL_CONTENT` 且不调度冗余写入）和 `delete_asset`（删除既有文件，须提供 `expectedRevision`）的 path 相对于对应 kind 目录；执行顺序为素材导入/替换 → 创建场景 → 编辑场景 → 编辑配置 → 删除素材。删除前会按批次后虚拟场景与配置检查引用：仍被引用时报 `ASSET_STILL_REFERENCED` 并阻断提交，覆盖不完整（或同批替换了 `game/figure/**/*.json` 清单）时报 `ASSET_REFERENCE_CHECK_INCOMPLETE`，存在同类动态引用时报 `ASSET_DYNAMIC_REFERENCE_PRESENT` 警告。
-- `change_plan` 支持 `responseMode: "full"`（默认）或 `"compact"`；紧凑模式返回 `summary`（按类型计数、总字节与诊断级别计数）、精简 `operations` 并过滤 `info` 级别诊断（因此 `NOOP_IDENTICAL_CONTENT` 会体现在 `summary.diagnosticCounts.info` 与 `operations[].noOp` 中），适合大批量素材导入。
+- `change_plan` 支持 `responseMode: "full"`（默认）或 `"compact"`，以及 `includeInfo: false`（默认省略 `REFERENCE_NONE` 杂讯，传 `true` 可完整查看；不影响 `NOOP_IDENTICAL_CONTENT`）；紧凑模式返回 `summary`（按类型计数、总字节与诊断级别计数）、精简 `operations` 并过滤 `info` 级别诊断（因此 `NOOP_IDENTICAL_CONTENT` 会体现在 `summary.diagnosticCounts.info` 与 `operations[].noOp` 中），适合大批量素材导入。
 - `edit_config` 使用 `game/config.txt` 的 `expectedRevision` 和 `{key,value}` 更新。可以修改已识别的字段（例如 `Game_name`、`Description`、`Title_img`）或在格式明确时追加这些字段；其他字段和注释原样保留。目标字段重复、格式不明确或值不受支持时会拒绝写入。
 - 方案提供原始 hash、有界前后文本和实际修改处 diff，截断明确标记。静态诊断会考虑本批次新增与删除文件；它不证明游戏最终能运行。
 - 流式计划只记录来源 ID、相对路径、大小和版本。应用时重新计算来源与暂存文件的 SHA-256，验证后发布。素材原样复制，不下载、不转码。文本编辑最多 256 个范围/操作。

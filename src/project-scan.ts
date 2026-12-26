@@ -1,4 +1,10 @@
-import { analyzeScene, type UnresolvedReference } from './analysis.js';
+import {
+  analyzeScene,
+  readAudioHeaderSafe,
+  type Diagnostic,
+  type StaticReference,
+  type UnresolvedReference,
+} from './analysis.js';
 import { AppError, publicError } from './errors.js';
 import { listFiles, readText, validateRelativePath } from './filesystem.js';
 import { LIMITS, type FileEntry, type ProjectConfig } from './types.js';
@@ -16,15 +22,30 @@ const SCENE_DIRECTORY = 'game/scene';
 export interface ProjectScanInput {
   startAfter?: string;
   limit?: number;
+  includeInfo?: boolean;
 }
 
+type WarningCode =
+  | 'UNKNOWN_OPTION_FLAG'
+  | 'INVALID_AUDIO_HEADER'
+  | 'SUSPICIOUSLY_SMALL_AUDIO'
+  | 'FIGURE_DIFF_TRANSFORM_RESET_RISK';
+
+const SURFACED_WARNING_CODES = new Set<string>([
+  'UNKNOWN_OPTION_FLAG',
+  'INVALID_AUDIO_HEADER',
+  'SUSPICIOUSLY_SMALL_AUDIO',
+  'FIGURE_DIFF_TRANSFORM_RESET_RISK',
+]);
+
 interface Issue {
-  category: 'missing' | 'unverified';
-  reason: UnresolvedReference['reason'];
+  category: 'missing' | 'unverified' | 'warning';
+  reason: UnresolvedReference['reason'] | WarningCode;
   kind: UnresolvedReference['kind'];
   line: number;
   endLine: number;
   target: string | null;
+  message?: string;
 }
 
 interface SceneResult {
@@ -61,6 +82,37 @@ function toIssue(reference: UnresolvedReference): Issue {
     line: reference.startLine,
     endLine: reference.endLine,
     target: hasLocalTarget ? safeTarget(reference.value) : null,
+  };
+}
+
+function warningToIssue(
+  diagnostic: Diagnostic,
+  staticReferences: StaticReference[],
+): Issue {
+  const isAudioWarning = diagnostic.code === 'INVALID_AUDIO_HEADER'
+    || diagnostic.code === 'SUSPICIOUSLY_SMALL_AUDIO';
+  let target: string | null = null;
+  let kind: UnresolvedReference['kind'] = diagnostic.code === 'FIGURE_DIFF_TRANSFORM_RESET_RISK'
+    ? 'figure'
+    : 'unknown';
+  if (isAudioWarning) {
+    const quoted = /"([^"]+)"/.exec(diagnostic.message)?.[1];
+    const matchedRef = staticReferences.find((ref) => (
+      ref.startLine === diagnostic.startLine
+      && (ref.kind === 'vocal' || ref.kind === 'bgm')
+      && (!quoted || ref.path === quoted)
+    ));
+    target = quoted ? safeTarget(quoted) : matchedRef?.path ?? null;
+    kind = matchedRef?.kind ?? 'unknown';
+  }
+  return {
+    category: 'warning',
+    reason: diagnostic.code as WarningCode,
+    kind,
+    line: diagnostic.startLine,
+    endLine: diagnostic.endLine,
+    target,
+    message: diagnostic.message,
   };
 }
 
@@ -139,6 +191,8 @@ export async function scanProject(
     }
 
     let references: UnresolvedReference[] = [];
+    let warningDiagnostics: Diagnostic[] = [];
+    let staticReferences: StaticReference[] = [];
     let live2dIssues: Live2dSceneIssue[] = [];
     try {
       checkpoint();
@@ -152,10 +206,14 @@ export async function scanProject(
       const analysis = await analyzeScene(document.text, scene.path, exists, {
         checkpoint,
         checkLive2d,
+        inspectAudio: (relative) => readAudioHeaderSafe(project.root, relative),
+        includeInfo: input.includeInfo,
         onResponseTruncated: () => { scene.reason = 'SCENE_ANALYSIS_TRUNCATED'; },
       });
       checkpoint();
       references = analysis.unresolvedReferences;
+      warningDiagnostics = analysis.diagnostics.filter((d) => SURFACED_WARNING_CODES.has(d.code));
+      staticReferences = analysis.staticReferences;
       live2dIssues = analysis.live2dIssues;
     } catch (error) {
       const { code } = publicError(error);
@@ -169,7 +227,7 @@ export async function scanProject(
     scenes.push(scene);
     detailBytes += rowBytes;
     for (const reference of references) {
-      if (reference.reason === 'none') continue;
+      if (reference.reason === 'none' && !input.includeInfo) continue;
       const issue = toIssue(reference);
       const issueBytes = jsonBytes(issue) + 1;
       if (detailBytes + issueBytes > PROJECT_SCAN_LIMITS.detailBytes) {
@@ -180,6 +238,19 @@ export async function scanProject(
       scene.issues.push(issue);
       detailBytes += issueBytes;
       if (reference.reason === 'check-failed') scene.reason ??= 'REFERENCE_CHECK_FAILED';
+    }
+    if (stopReason === null) {
+      for (const diagnostic of warningDiagnostics) {
+        const issue = warningToIssue(diagnostic, staticReferences);
+        const issueBytes = jsonBytes(issue) + 1;
+        if (detailBytes + issueBytes > PROJECT_SCAN_LIMITS.detailBytes) {
+          scene.reason = 'REPORT_LIMIT';
+          stopReason = 'report_limit';
+          break;
+        }
+        scene.issues.push(issue);
+        detailBytes += issueBytes;
+      }
     }
     if (stopReason === null) {
       for (const issue of live2dIssues) {

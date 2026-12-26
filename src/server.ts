@@ -4,6 +4,7 @@ import packageInfo from '../package.json' with { type: 'json' };
 import { publicError, AppError } from './errors.js';
 import type { RootIssue } from './config.js';
 import { ReadService, ASSET_DIRS } from './service.js';
+import { ASSET_INSPECT_LIMITS } from './asset-inspect.js';
 import { ASSET_MEDIA_KINDS } from './references.js';
 import { PROJECT_SCAN_LIMITS } from './project-scan.js';
 import { LIMITS, type AppConfig } from './types.js';
@@ -92,18 +93,32 @@ export function createServer(config: AppConfig, options: WriteToolOptions & { is
   server.registerTool('project_list', { description: 'List only projects authorized in the local configuration.', inputSchema: z.object(paging).strict(), annotations }, args => result(() => service.projects(args)));
   server.registerTool('project_inspect', { description: 'Inspect an authorized WebGAL project and its configuration summary. Use webgal_status with the projectId for connection troubleshooting and next steps.', inputSchema: z.object({ projectId }).strict(), annotations }, args => result(async () => ({ ...await service.inspect(args.projectId), ...(writeToolsEnabled ? { readOnly: false, writeToolsEnabled: true, writeAuthorization: 'per-session' } : {}) })));
   server.registerTool('project_scan', {
-    description: 'Report missing and unverified references in saved scenes of an authorized project. Read-only and bounded. Check coverage and continue with scope.nextStartAfter when present. Does not fetch URLs or run the game.',
+    description: 'Report missing, suspicious, and unverified references in saved scenes of an authorized project. Read-only and bounded. Check coverage and continue with scope.nextStartAfter when present. Does not fetch URLs or run the game.',
     inputSchema: z.object({
       projectId,
       limit: z.number().int().min(1).max(PROJECT_SCAN_LIMITS.scenes).optional(),
       startAfter: z.string().min(1).max(32767).optional(),
+      includeInfo: z.boolean().optional(),
     }).strict(),
     annotations,
   }, args => result(() => service.scan(args.projectId, args)));
   server.registerTool('scene_list', { description: 'List .txt scenes recursively, with paths relative to game/scene and bounded pagination.', inputSchema: z.object({ projectId, ...paging }).strict(), annotations }, args => result(() => service.scenes(args.projectId, args)));
   server.registerTool('scene_read', { description: 'Read a UTF-8 scene from disk with raw-byte SHA-256 revision and newline metadata. It may differ from unsaved Terre content.', inputSchema: z.object({ projectId, path: relativePath }).strict(), annotations }, args => result(() => service.scene(args.projectId, args.path)));
-  server.registerTool('scene_validate', { description: 'Analyze scene syntax and static references without executing scripts or fetching resources. Dynamic references remain unresolved.', inputSchema: z.object({ projectId, path: relativePath, candidateText: z.string().max(LIMITS.textBytes).optional() }).strict(), annotations }, args => result(() => service.validate(args.projectId, args.path, args.candidateText)));
+  server.registerTool('scene_validate', { description: 'Analyze scene syntax, option flags, audio headers, and static references without executing scripts or fetching resources. Dynamic references remain unresolved.', inputSchema: z.object({ projectId, path: relativePath, candidateText: z.string().max(LIMITS.textBytes).optional(), includeInfo: z.boolean().optional() }).strict(), annotations }, args => result(() => service.validate(args.projectId, args.path, args.candidateText, args.includeInfo)));
   server.registerTool('asset_list', { description: 'List existing assets in known game asset directories; no import, overwrite or download.', inputSchema: z.object({ projectId, kind: z.enum(Object.keys(ASSET_DIRS) as [keyof typeof ASSET_DIRS, ...(keyof typeof ASSET_DIRS)[]]).optional(), ...paging }).strict(), annotations }, args => result(() => service.assets(args.projectId, args.kind, args)));
+  server.registerTool('asset_inspect', {
+    description: 'Inspect up to 32 local media assets from an authorized project (projectId + item kind) or asset source (sourceId). Reports size, SHA-256, image dimensions, PNG non-transparent contentBBox/heightRatio, and audio duration without external binaries.',
+    inputSchema: z.object({
+      projectId: projectId.optional(),
+      sourceId: projectId.optional(),
+      items: z.array(z.object({
+        kind: z.enum(ASSET_MEDIA_KINDS).optional(),
+        path: relativePath,
+      }).strict()).min(1).max(ASSET_INSPECT_LIMITS.maxItems),
+      computeAlphaBBox: z.boolean().optional(),
+    }).strict(),
+    annotations,
+  }, args => result(() => service.inspectAssets(args)));
   server.registerTool('asset_unused', {
     description: 'Report unreferenced local media assets (background, figure, bgm, vocal, video) across saved scenes, game/config.txt, and referenced Live2D packages. Read-only and bounded; check coverage before deleting anything.',
     inputSchema: z.object({

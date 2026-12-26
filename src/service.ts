@@ -3,7 +3,8 @@ import { lstat, open, realpath, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 import { getProject } from './config.js';
 import { listFiles, readText, resolveSafe, validateRelativePath } from './filesystem.js';
-import { analyzeScene, parseGameConfig } from './analysis.js';
+import { analyzeScene, parseGameConfig, readAudioHeaderSafe } from './analysis.js';
+import { inspectAssets, type AssetInspectInput, type AssetInspectReport } from './asset-inspect.js';
 import { scanProject, type ProjectScanInput } from './project-scan.js';
 import { inspectTerre, previewUrl, type TerreInspection } from './terre.js';
 import { AppError, publicError } from './errors.js';
@@ -275,15 +276,22 @@ export class ReadService {
     const project = getProject(this.config, projectId);
     return { path: validateRelativePath(relative), ...await readText(project.root, scenePath(relative)) };
   }
-  async validate(projectId: string, relative: string, candidateText?: string) {
+  async validate(projectId: string, relative: string, candidateText?: string, includeInfo = false) {
     const project = getProject(this.config, projectId);
     scenePath(relative);
     await directory(project.root, 'game/scene');
     const document = candidateText === undefined ? await readText(project.root, scenePath(relative)) : null;
     const text = document?.text ?? candidateText!;
     if (Buffer.byteLength(text, 'utf8') > LIMITS.textBytes) throw new AppError('LIMIT_EXCEEDED', 'The scene exceeds the text limit.');
-    const analysis = await analyzeScene(text, relative, path => exists(project.root, path), { checkLive2d: createLive2dSceneCheck(project) });
+    const analysis = await analyzeScene(text, relative, path => exists(project.root, path), {
+      checkLive2d: createLive2dSceneCheck(project),
+      inspectAudio: path => readAudioHeaderSafe(project.root, path),
+      includeInfo,
+    });
     return { path: relative, source: document ? 'disk' : 'candidate', revision: document?.revision ?? null, ...analysis };
+  }
+  inspectAssets(input: AssetInspectInput): Promise<AssetInspectReport> {
+    return inspectAssets(this.config, input);
   }
   async assets(projectId: string, kind: AssetKind | undefined, input: PageInput) {
     const project = getProject(this.config, projectId);

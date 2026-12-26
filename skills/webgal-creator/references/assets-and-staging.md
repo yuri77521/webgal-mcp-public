@@ -41,6 +41,10 @@ Prepare new files in the registered asset source outside the game. Inspect exact
 
 Plan music, one-shot effects, and sustained ambience separately. For a sustained cue, record where it starts, what continues across scenes, and where it stops or fades. Where an in-engine fade is unavailable, use a tested, compatible staged fade asset if needed. Inspect audio transitions with a real browser and use playback and source levels to judge mixing. A playback probe alone cannot establish acceptable listening quality. If a cue needs a fallback, handle silence or narration at the asset readiness gate.
 
+- **Per-page 1:1 voice entries.** Split generated voice for multi-page dialogue 1:1 by final page (e.g., `F2185_p1`, `F2185_p2`) and bind each page with its own `-vocal=`. Never share one long audio file across multiple pages.
+- **Pronunciation lexicon lock (Japanese / foreign TTS).** Before batch TTS generation, compile a reading table (`原文 / 读音（假名或注音）/ 适用角色或语境 / 备注`) for character names, nicknames, and ambiguous terms, have the user confirm it, and store it in private staging.
+- **Event CG entry/exit.** Clear all active figure slots before switching to a full-screen Event CG with `changeBg`. On exit, explicitly restore the room background with `changeBg` before re-entering returning figures.
+
 ## Presentation quality review
 
 Review presentation against the approved Markdown and asset decisions during the [saved Chrome check](acceptance.md#chrome-playthrough-and-evidence). Reuse any screenshots and playback observations from the selected scenes or cues. Report effects outside the sampled scope as unverified when relevant. Inspect presentation separately from the static scan.
