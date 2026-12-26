@@ -182,6 +182,7 @@ CLI 通过 stdio（标准输入输出）与客户端通信。直接在终端启�
 | `scene_read` | UTF-8 原文、原始字节 SHA-256、BOM 和换行信息 |
 | `scene_validate` | 解析磁盘或候选文本，检查静态引用；不执行脚本、不下载 URL |
 | `asset_list` | 列出背景、立绘、BGM、语音、视频、动画目录的既有文件元数据 |
+| `asset_unused` | 跨已保存场景、`game/config.txt` 及已引用 Live2D 模型包检查未被引用的本机媒体素材（只读、有界：`maxItems: 100`、`maxHashedBytes: 128 MiB`、`maxSingleFileBytes: 100 MiB`、`timeMs: 5000`）；删除前先核对 `coverage` |
 | `live2d_model_discover` | 在登记的素材目录内查找模型入口，比较候选及缺失的基础文件 |
 | `live2d_model_inspect` | 按入口内容检查 Cubism 2 或标准 `.model3.json` 的依赖，区分动作组、组内成员和表情 |
 | `live2d_model_entries` | 按动作、表情或依赖分页，返回原名、登记状态、播放文件和内容指纹 |
@@ -227,7 +228,7 @@ CLI 通过 stdio（标准输入输出）与客户端通信。直接在终端启�
 ### 素材导入限制
 
 - 背景图、立绘、BGM、语音和视频超过 1 MiB 时走流式导入，单文件最多 **100 MiB**，流式部分每批合计最多 **128 MiB**。
-- 不超过 1 MiB 的普通素材与场景、配置共用每批 **4 MiB** 的缓冲写入额度。场景、配置和普通导入的立绘 JSON 均限 **1 MiB/文件**。两类额度分别计算，每批最多 32 项操作。
+- 不超过 1 MiB 的普通素材与场景、配置共用每批 **4 MiB** 的缓冲写入额度。场景、配置和普通导入的立绘 JSON 均限 **1 MiB/文件**。混合批次每批最多 **32** 项操作；纯素材批次（`import_asset` / `replace_asset` / `delete_asset`）每批最多 **128** 项操作，普通流式素材在纯素材批次内统一走流式复制。
 - Live2D 模型入口 JSON 最多 **1 MiB**。完整模型包和按动作、表情分批导入的规则见 [Live2D 模型与演出](#live2d-模型与演出)。
 
 ## 导出前检查工程
@@ -255,8 +256,8 @@ node dist/cli.js --config webgal-mcp.local.json --state-root "<absolute-private-
 | --- | --- |
 | `asset_source_list` | 列出已登记来源 ID，不暴露物理根目录 |
 | `asset_source_inspect` | 来源文件原始 SHA-256 与大小，不向模型发送二进制 |
-| `write_session_begin` | 记录本次用户保存/离开声明、工程和精确路径范围；未准备好时拒绝并撤销该工程先前交接 |
-| `change_plan` | 创建/编辑场景、导入素材、修改配置的有界方案；无会话只生成不可提交草案 |
+| `write_session_begin` | 记录本次用户保存/离开声明、工程以及精确路径 `paths` 或纯素材目录前缀 `pathPrefixes`（如 `game/vocal/*`，禁止 `game/scene/*` 与 `game/config.txt`）；未准备好时拒绝并撤销该工程先前交接 |
+| `change_plan` | 创建/编辑场景、修改配置及导入/替换/删除素材的有界方案（纯素材批次最多 128 项，混合批次最多 32 项）；支持 `responseMode: "compact"`；无会话只生成不可提交草案 |
 | `live2d_import_plan` | 审阅 Live2D 模型包及目标文件；交接后生成供 `change_apply` 使用的计划 |
 | `change_apply` | 版本及来源复核、全部备份后提交；同计划同键幂等重放 |
 | `write_session_end` | 结束写入会话并返回批次摘要。部分完成或结果不确定时，先核对恢复状态，再重开 Terre |
@@ -270,12 +271,14 @@ node dist/cli.js --config webgal-mcp.local.json --state-root "<absolute-private-
 
 路径和操作约定：
 
-- 会话/恢复的 `paths` 为工程相对路径，例如 `game/scene/start.txt`、`game/config.txt`。
-- `create_scene` / `edit_scene` 的 path 相对于 `game/scene`；创建内容由 text 提供，编辑使用 expectedRevision 及基于原文的 UTF-16 半开范围 `{start,end,text}`，不计文件头 BOM。编辑按原文 offset 排序、互不重叠，不切断 emoji。
-- `import_asset` 的 path 相对于对应 kind 目录，使用 sourceId、sourcePath、expectedSourceRevision；素材先提交，场景/配置随后。新场景/素材不覆盖，父目录必须已存在。
+- 会话/恢复的 `paths` 为工程相对路径，例如 `game/scene/start.txt`、`game/config.txt`；`write_session_begin` 也可传入纯素材目录前缀 `pathPrefixes`（例如 `game/vocal/*`），单会话内可顺序提交多批 `change_plan` → `change_apply`，`write_session_end` 会汇总全部批次。
+- `create_scene` / `edit_scene` 的 path 相对于 `game/scene`；创建内容由 text 提供，编辑支持三种互斥模式之一：UTF-16 半开范围 `edits`（`{start,end,text}`，不计文件头 BOM，按原文排序不重叠且不切断 emoji）、唯一文本替换 `replaceEdits`（`{target,replacement,occurrence?}`，其中 `occurrence` 仅接受 `"unique"`；目标不存在报 `EDIT_TARGET_NOT_FOUND`、多重匹配报 `EDIT_TARGET_AMBIGUOUS`）或行号范围替换 `lineEdits`（`{startLine,endLine,text}`，1-indexed，保留既有行尾，故 `text` 不要自带结尾换行以避免双换行，空 `text` 整行删除不留空行）。`EDIT_OVERLAP` 同时适用于 `replaceEdits` 与 `lineEdits`；上述三类编辑定位错误均以 `committable: false`、`planId: null` 和 error 诊断返回，不会抛弃草案或修改磁盘。所有模式均保留原文件 CRLF/LF 行尾与 BOM。
+- `import_asset`（仅新建）、`replace_asset`（替换既有文件，须提供 `expectedTargetRevision`；内容相同时返回 `NOOP_IDENTICAL_CONTENT` 且不调度冗余写入）和 `delete_asset`（删除既有文件，须提供 `expectedRevision`）的 path 相对于对应 kind 目录；执行顺序为素材导入/替换 → 创建场景 → 编辑场景 → 编辑配置 → 删除素材。删除前会按批次后虚拟场景与配置检查引用：仍被引用时报 `ASSET_STILL_REFERENCED` 并阻断提交，覆盖不完整（或同批替换了 `game/figure/**/*.json` 清单）时报 `ASSET_REFERENCE_CHECK_INCOMPLETE`，存在同类动态引用时报 `ASSET_DYNAMIC_REFERENCE_PRESENT` 警告。
+- `change_plan` 支持 `responseMode: "full"`（默认）或 `"compact"`；紧凑模式返回 `summary`（按类型计数、总字节与诊断级别计数）、精简 `operations` 并过滤 `info` 级别诊断（因此 `NOOP_IDENTICAL_CONTENT` 会体现在 `summary.diagnosticCounts.info` 与 `operations[].noOp` 中），适合大批量素材导入。
 - `edit_config` 使用 `game/config.txt` 的 `expectedRevision` 和 `{key,value}` 更新。可以修改已识别的字段（例如 `Game_name`、`Description`、`Title_img`）或在格式明确时追加这些字段；其他字段和注释原样保留。目标字段重复、格式不明确或值不受支持时会拒绝写入。
-- 方案提供原始 hash、有界前后文本和实际修改处 diff，截断明确标记。静态诊断会考虑本批次新增文件；它不证明游戏最终能运行。
-- 流式计划只记录来源 ID、相对路径、大小和版本。应用时重新计算来源与暂存文件的 SHA-256，验证后以仅新建方式发布。素材原样复制，不下载、不转码。文本编辑最多 256 个范围/操作。
+- 方案提供原始 hash、有界前后文本和实际修改处 diff，截断明确标记。静态诊断会考虑本批次新增与删除文件；它不证明游戏最终能运行。
+- 流式计划只记录来源 ID、相对路径、大小和版本。应用时重新计算来源与暂存文件的 SHA-256，验证后发布。素材原样复制，不下载、不转码。文本编辑最多 256 个范围/操作。
+- `recovery_restore` 支持纯素材批次最多 128 项；恢复已删除且当前磁盘不存在的素材时传 `expectedRevision: null`，若目标路径已存在新文件则拒绝覆盖。
 
 冲突时不提供 force。failed、partial、uncertain 结果带 `isError=true` 和批次状态，必须检查实际磁盘后再决定，不能自动重试覆盖；complete 也可能带锁释放警告。多文件不具备原子性，hash 与外部写入之间仍有竞争窗口。
 

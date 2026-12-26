@@ -118,6 +118,15 @@ interface ModelAnalysis {
   allMotions: Live2dMotion[];
   allExpressions: Live2dExpression[];
   allUnregisteredExpressions: Live2dUnregisteredExpression[];
+  allIssueCodes: Set<string>;
+}
+
+export interface Live2dExpandedReferences {
+  entryPath: string;
+  packageRoot: string;
+  protectedPaths: string[];
+  complete: boolean;
+  reasons: string[];
 }
 
 export interface Live2dModelSelectorInspection {
@@ -332,7 +341,11 @@ function countsFor(
   };
 }
 
-function emptyAnalysis(context: LocationContext, report: Live2dModelReport): ModelAnalysis {
+function emptyAnalysis(
+  context: LocationContext,
+  report: Live2dModelReport,
+  allIssueCodes: Set<string>,
+): ModelAnalysis {
   return {
     context,
     report,
@@ -342,6 +355,7 @@ function emptyAnalysis(context: LocationContext, report: Live2dModelReport): Mod
     allMotions: [],
     allExpressions: [],
     allUnregisteredExpressions: [],
+    allIssueCodes,
   };
 }
 
@@ -378,7 +392,9 @@ async function analyzeLive2dModel(
   const dependencyLocations = new Map<string, string>();
   const dependencyByPath = new Map<string, Live2dDependency>();
   const motionEntries: MotionEntry[] = [];
+  const allIssueCodes = new Set<string>();
   const addIssue = (code: string, status: Exclude<Live2dStatus, 'valid'>, field: string, path?: string) => {
+    allIssueCodes.add(code);
     if (report.issues.length < maxIssues) {
       report.issues.push({ code, status, field, ...(path === undefined ? {} : { path }) });
     }
@@ -400,7 +416,7 @@ async function analyzeLive2dModel(
         : 'unverified',
       'model',
     );
-    return emptyAnalysis(context, report);
+    return emptyAnalysis(context, report, allIssueCodes);
   }
 
   checkpoint?.();
@@ -409,11 +425,11 @@ async function analyzeLive2dModel(
     document = JSON.parse(entry.text);
   } catch {
     addIssue('MODEL_JSON_INVALID', 'invalid', 'model');
-    return emptyAnalysis(context, report);
+    return emptyAnalysis(context, report, allIssueCodes);
   }
   if (!object(document)) {
     addIssue('MODEL_STRUCTURE_INVALID', 'invalid', 'model');
-    return emptyAnalysis(context, report);
+    return emptyAnalysis(context, report, allIssueCodes);
   }
 
   const isCubism3 = Object.hasOwn(document, 'FileReferences')
@@ -424,7 +440,7 @@ async function analyzeLive2dModel(
   report.format = isCubism3 ? 'cubism3' : isCubism2 ? 'cubism2' : 'unknown';
   if (report.format === 'unknown') {
     addIssue('MODEL_FORMAT_UNVERIFIED', 'invalid', 'model');
-    return emptyAnalysis(context, report);
+    return emptyAnalysis(context, report, allIssueCodes);
   }
 
   const addDependency = (
@@ -477,7 +493,7 @@ async function analyzeLive2dModel(
     const refs = document.FileReferences;
     if (!object(refs)) {
       addIssue('MODEL_STRUCTURE_INVALID', 'invalid', 'FileReferences');
-      return emptyAnalysis(context, report);
+      return emptyAnalysis(context, report, allIssueCodes);
     }
     if (Object.keys(refs).some(key => !cubism3KnownFields.has(key))) {
       addIssue('UNKNOWN_DEPENDENCY_FIELD', 'unverified', 'FileReferences');
@@ -672,6 +688,93 @@ async function analyzeLive2dModel(
     allMotions,
     allExpressions,
     allUnregisteredExpressions,
+    allIssueCodes,
+  };
+}
+
+const EXPANSION_NON_BLOCKING_CODES = new Set([
+  'MODEL_MISSING',
+  'DEPENDENCY_MISSING',
+]);
+
+export async function expandLive2dModelReferences(
+  projectRoot: string,
+  modelPath: string,
+  checkpoint?: () => void,
+): Promise<Live2dExpandedReferences> {
+  let validatedModelPath: string;
+  try {
+    validatedModelPath = modelEntryPath(modelPath);
+  } catch (error) {
+    return {
+      entryPath: modelPath,
+      packageRoot: '',
+      protectedPaths: [],
+      complete: false,
+      reasons: [publicError(error).code],
+    };
+  }
+
+  const packageRoot = validatedModelPath.includes('/')
+    ? validatedModelPath.slice(0, validatedModelPath.indexOf('/'))
+    : '';
+  const entryPath = `game/figure/${validatedModelPath}`;
+  const config: AppConfig = {
+    version: 1,
+    projects: [{ id: '__live2d_expand__', root: projectRoot }],
+    sources: [],
+  };
+
+  let analysis: ModelAnalysis;
+  try {
+    analysis = await analyzeLive2dModel(
+      config,
+      {
+        kind: 'project',
+        projectId: '__live2d_expand__',
+        modelPath: validatedModelPath,
+        rootPath: packageRoot,
+      },
+      checkpoint,
+    );
+  } catch (error) {
+    return {
+      entryPath,
+      packageRoot,
+      protectedPaths: [entryPath],
+      complete: false,
+      reasons: [publicError(error).code],
+    };
+  }
+
+  const protectedSet = new Set<string>([entryPath]);
+  for (const dependency of analysis.allDependencies) {
+    const locationPath = analysis.dependencyLocations.get(dependency.path);
+    if (locationPath) {
+      protectedSet.add(`game/figure/${locationPath}`);
+    }
+  }
+  const modelDir = posix.dirname(validatedModelPath);
+  for (const expression of analysis.allUnregisteredExpressions) {
+    const locationPath = posix.normalize(posix.join(modelDir, expression.file));
+    if (locationPath !== '..' && !locationPath.startsWith('../')) {
+      protectedSet.add(`game/figure/${locationPath}`);
+    }
+  }
+
+  const reasons: string[] = [];
+  for (const code of analysis.allIssueCodes) {
+    if (!EXPANSION_NON_BLOCKING_CODES.has(code)) {
+      reasons.push(code);
+    }
+  }
+
+  return {
+    entryPath,
+    packageRoot,
+    protectedPaths: [...protectedSet],
+    complete: reasons.length === 0,
+    reasons,
   };
 }
 

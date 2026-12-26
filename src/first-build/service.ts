@@ -389,6 +389,8 @@ export class FirstBuildService {
       }
       if (operation.type === 'import_asset') {
         if (!approvedAsset(assets.get(target), operation)) this.pause(run, '素材、来源或目标超出本次授权：' + target + '。');
+      } else if (operation.type === 'replace_asset' || operation.type === 'delete_asset') {
+        this.pause(run, '首版写入不支持replace_asset或delete_asset操作：' + target + '。');
       } else if (operation.type === 'edit_config') {
         if (operation.updates.some(update => !run.scope.configKeys.includes(update.key))) {
           this.pause(run, '申请的设置项超出本次授权。');
@@ -432,7 +434,14 @@ export class FirstBuildService {
         pending = true;
         const outcome = await run.writer.apply(session.id, planId, key);
         if (outcome.status !== 'complete' || outcome.warnings?.length) this.pause(run, '写入结果需要核对，计划 ' + planId + '。');
-        run.baseline = await this.verify(run, new Map(review.operations.map(operation => [operation.path, operation.afterRevision])));
+        const afterRevisions = new Map<string, string>();
+        for (const op of review.operations) {
+          if (op.afterRevision === null) {
+            throw new AppError('FIRST_BUILD_CANDIDATE_INVALID', 'First-build batches do not support file deletion.');
+          }
+          afterRevisions.set(op.path, op.afterRevision);
+        }
+        run.baseline = await this.verify(run, afterRevisions);
         await writeFile(path.join(run.directory, planId + '.result.json'), JSON.stringify(outcome), { flag: 'wx', mode: 0o600 });
         receipt.outcome = outcome;
         return { planId, ...outcome };
@@ -580,7 +589,13 @@ export class FirstBuildService {
         if (rawOutcome.status !== 'complete' || rawOutcome.warnings?.length) {
           this.pause(run, 'Live2D 写入结果需要核对，计划 ' + planId + '。');
         }
-        const updates = new Map(rawOutcome.operations.map(op => [op.path, op.newRevision]));
+        const updates = new Map<string, string>();
+        for (const op of rawOutcome.operations) {
+          if (op.newRevision === null) {
+            this.pause(run, 'Live2D 写入结果包含意外的删除操作，计划 ' + planId + '。');
+          }
+          updates.set(op.path, op.newRevision);
+        }
         const allowedNewDirs = collectAllowedNewDirs(run.baseline, capturedModel, rawOutcome.operations);
         run.baseline = await this.verify(run, updates, allowedNewDirs);
         const outcome: BusinessApplyResult = {
@@ -609,7 +624,9 @@ export class FirstBuildService {
         receipt.live2d = live2dMeta;
         track.planIds.add(planId);
         for (const op of outcome.operations) {
-          track.appliedFiles.set(op.path, op.afterRevision);
+          if (op.afterRevision !== null) {
+            track.appliedFiles.set(op.path, op.afterRevision);
+          }
         }
         if (planned.batch.entryIncluded) {
           track.entryIncluded = true;
@@ -667,7 +684,9 @@ export class FirstBuildService {
     const writes = new Map<string, string>();
     for (const receipt of run.receipts.values()) {
       for (const operation of receipt.outcome?.operations ?? []) {
-        writes.set(operation.path, operation.afterRevision);
+        if (operation.afterRevision !== null) {
+          writes.set(operation.path, operation.afterRevision);
+        }
       }
     }
     const missing = [...run.requiredTargets].filter(([target, original]) => {

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { stat } from 'node:fs/promises';
+import { lstat, open, realpath, stat } from 'node:fs/promises';
+import * as path from 'node:path';
 import { getProject } from './config.js';
 import { listFiles, readText, resolveSafe, validateRelativePath } from './filesystem.js';
 import { analyzeScene, parseGameConfig } from './analysis.js';
@@ -8,6 +9,13 @@ import { inspectTerre, previewUrl, type TerreInspection } from './terre.js';
 import { AppError, publicError } from './errors.js';
 import { LIMITS, type AppConfig, type ProjectConfig } from './types.js';
 import { createLive2dSceneCheck } from './live2d/scene.js';
+import {
+  ASSET_MEDIA_KINDS,
+  collectProjectReferences,
+  isPathReferenced,
+  type AssetMediaKind,
+  type ReferenceCoverage,
+} from './references.js';
 
 export interface PageInput { cursor?: string; limit?: number }
 export function page<T>(items: T[], key: string, input: PageInput) {
@@ -29,6 +37,127 @@ export function page<T>(items: T[], key: string, input: PageInput) {
 
 export const ASSET_DIRS = { background: 'background', figure: 'figure', bgm: 'bgm', vocal: 'vocal', video: 'video', animation: 'animation' } as const;
 export type AssetKind = keyof typeof ASSET_DIRS;
+
+export const UNUSED_ASSET_LIMITS = Object.freeze({
+  maxItems: 100,
+  maxHashedBytes: 128 * 1024 * 1024,
+  maxSingleFileBytes: 100 * 1024 * 1024,
+  timeMs: 5000,
+});
+
+export interface UnusedAssetsInput {
+  kinds?: AssetMediaKind[];
+  prefix?: string;
+}
+
+export interface UnusedAssetEntry {
+  path: string;
+  kind: AssetMediaKind;
+  bytes: number;
+  revision: string | null;
+}
+
+export interface UnusedAssetsReport {
+  projectId: string;
+  unused: UnusedAssetEntry[];
+  totalBytes: number;
+  totalCount: number;
+  coverage: ReferenceCoverage & {
+    truncated: boolean;
+    hashesSkipped: number;
+    hashedBytes: number;
+  };
+}
+
+function casefoldForPlatform(value: string): string {
+  return process.platform === 'win32' ? value.toLowerCase() : value;
+}
+
+function validateAssetPrefix(prefix: string | undefined): string | undefined {
+  if (prefix === undefined || prefix === '') {
+    return undefined;
+  }
+  if (
+    typeof prefix !== 'string'
+    || prefix.length > 1024
+    || prefix.startsWith('/')
+    || prefix.includes('\\')
+    || prefix.includes('%')
+    || /[\u0000-\u001f\u007f]/.test(prefix)
+  ) {
+    throw new AppError('INVALID_ARGUMENT', 'Asset prefix must be a safe relative path.');
+  }
+  const trimmedForValidation = prefix.endsWith('/') ? prefix.slice(0, -1) : prefix;
+  if (trimmedForValidation === '') {
+    throw new AppError('INVALID_ARGUMENT', 'Asset prefix must be a safe relative path.');
+  }
+  validateRelativePath(trimmedForValidation);
+  return prefix;
+}
+
+async function streamSha256(
+  root: string,
+  relative: string,
+  maxSingleFileBytes: number,
+): Promise<{ revision: string; bytesRead: number } | null> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    const validated = validateRelativePath(relative);
+    const canonicalRoot = await realpath(path.resolve(root));
+    let current = canonicalRoot;
+    let leafStat: Awaited<ReturnType<typeof lstat>> | undefined;
+    for (const segment of validated.split('/')) {
+      current = path.join(current, segment);
+      const entryStat = await lstat(current, { bigint: true });
+      if (entryStat.isSymbolicLink()) {
+        return null;
+      }
+      leafStat = entryStat;
+    }
+    if (!leafStat || !leafStat.isFile() || leafStat.size > BigInt(maxSingleFileBytes)) {
+      return null;
+    }
+    const target = await resolveSafe(canonicalRoot, validated);
+    handle = await open(target, 'r');
+    const before = await handle.stat({ bigint: true });
+    if (
+      !before.isFile()
+      || before.dev !== leafStat.dev
+      || before.ino !== leafStat.ino
+      || before.size > BigInt(maxSingleFileBytes)
+    ) {
+      return null;
+    }
+    const hash = createHash('sha256');
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    let bytesRead = 0;
+    while (true) {
+      const result = await handle.read(chunk, 0, chunk.byteLength, bytesRead);
+      if (result.bytesRead === 0) break;
+      bytesRead += result.bytesRead;
+      if (bytesRead > maxSingleFileBytes) {
+        return null;
+      }
+      hash.update(chunk.subarray(0, result.bytesRead));
+    }
+    const after = await handle.stat({ bigint: true });
+    if (
+      before.dev !== after.dev
+      || before.ino !== after.ino
+      || before.size !== after.size
+      || before.mtimeNs !== after.mtimeNs
+      || before.ctimeNs !== after.ctimeNs
+      || BigInt(bytesRead) !== after.size
+    ) {
+      return null;
+    }
+    return { revision: hash.digest('hex'), bytesRead };
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
 const scenePath = (input: string) => {
   const relative = validateRelativePath(input);
   if (!relative.toLowerCase().endsWith('.txt')) throw new AppError('INVALID_ARGUMENT', 'Scene paths must end with .txt and be relative to game/scene.');
@@ -172,6 +301,95 @@ export class ReadService {
       if (files.length > LIMITS.entries) throw new AppError('LIMIT_EXCEEDED', 'Too many assets. Select a kind.');
     }
     return { ...page(files, `assets:${projectId}:${kind ?? 'all'}`, input), missingKinds };
+  }
+  async unusedAssets(projectId: string, options: UnusedAssetsInput = {}): Promise<UnusedAssetsReport> {
+    const start = performance.now();
+    const checkpoint = () => {
+      if (performance.now() - start >= UNUSED_ASSET_LIMITS.timeMs) {
+        throw new AppError('SCAN_TIME_LIMIT', 'The unused asset scan time budget elapsed.');
+      }
+    };
+    const project = getProject(this.config, projectId);
+    const requestedKinds = options.kinds === undefined ? [...ASSET_MEDIA_KINDS] : [...new Set(options.kinds)];
+    if (
+      requestedKinds.length === 0
+      || requestedKinds.some(kind => !(ASSET_MEDIA_KINDS as readonly string[]).includes(kind))
+    ) {
+      throw new AppError('INVALID_ARGUMENT', 'kinds must contain valid media asset kinds.');
+    }
+    const prefix = validateAssetPrefix(options.prefix);
+    const foldedPrefix = prefix === undefined ? undefined : casefoldForPlatform(prefix);
+
+    await directory(project.root, 'game');
+    const candidates: Array<{ path: string; kind: AssetMediaKind; size: number }> = [];
+    for (const kind of requestedKinds) {
+      checkpoint();
+      const dir = `game/${kind}`;
+      let files;
+      try {
+        files = await listFiles(project.root, dir, undefined, { statOnly: true, checkpoint });
+      } catch (error) {
+        if (error instanceof AppError && error.code === 'FILE_NOT_FOUND') {
+          continue;
+        }
+        throw error;
+      }
+      for (const file of files) {
+        const relToKind = file.path.slice(dir.length + 1);
+        if (foldedPrefix !== undefined && !casefoldForPlatform(relToKind).startsWith(foldedPrefix)) {
+          continue;
+        }
+        candidates.push({ path: file.path, kind, size: file.size });
+      }
+    }
+
+    const index = await collectProjectReferences(project, { checkpoint });
+    const matchedUnused = candidates
+      .filter(candidate => !isPathReferenced(index, candidate.path).referenced)
+      .sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
+
+    const totalCount = matchedUnused.length;
+    const totalBytes = matchedUnused.reduce((sum, item) => sum + item.size, 0);
+
+    let hashedBytes = 0;
+    let hashesSkipped = 0;
+    let truncated = matchedUnused.length > UNUSED_ASSET_LIMITS.maxItems;
+    const unused: UnusedAssetEntry[] = [];
+
+    for (const item of matchedUnused.slice(0, UNUSED_ASSET_LIMITS.maxItems)) {
+      if (
+        item.size > UNUSED_ASSET_LIMITS.maxSingleFileBytes
+        || hashedBytes + item.size > UNUSED_ASSET_LIMITS.maxHashedBytes
+        || performance.now() - start >= UNUSED_ASSET_LIMITS.timeMs
+      ) {
+        hashesSkipped += 1;
+        truncated = true;
+        unused.push({ path: item.path, kind: item.kind, bytes: item.size, revision: null });
+        continue;
+      }
+      const hashed = await streamSha256(project.root, item.path, UNUSED_ASSET_LIMITS.maxSingleFileBytes);
+      if (!hashed) {
+        hashesSkipped += 1;
+        truncated = true;
+        unused.push({ path: item.path, kind: item.kind, bytes: item.size, revision: null });
+        continue;
+      }
+      hashedBytes += hashed.bytesRead;
+      unused.push({ path: item.path, kind: item.kind, bytes: item.size, revision: hashed.revision });
+    }
+
+    return {
+      projectId,
+      unused,
+      totalBytes,
+      totalCount,
+      coverage: {
+        ...index.coverage,
+        truncated,
+        hashesSkipped,
+        hashedBytes,
+      },
+    };
   }
   async gameConfig(projectId: string) {
     const document = await readText(getProject(this.config, projectId).root, 'game/config.txt');

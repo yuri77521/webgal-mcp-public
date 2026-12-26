@@ -18,11 +18,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AppError } from '../../src/errors.js';
 import {
   assertWritePath,
+  isAssetTargetPath,
   publishTarget,
   snapshotTarget,
   stagingRelative
 } from '../../src/changes/targets.js';
-import { WRITE_LIMITS } from '../../src/changes/types.js';
+import { ASSET_BATCH_LIMITS, WRITE_LIMITS } from '../../src/changes/types.js';
 
 const BATCH_ID = '11111111-1111-4111-8111-111111111111';
 const POWERSHELL_PATH = 'C:/Program Files/PowerShell/7/pwsh.exe';
@@ -97,10 +98,21 @@ describe('write targets', () => {
     expect(assertWritePath('game/vocal/voice.ogg', true)).toBe('game/vocal/voice.ogg');
     expect(assertWritePath('game/video/op.mp4', true)).toBe('game/video/op.mp4');
 
+    expect(assertWritePath('game/background/bg.png', false)).toBe('game/background/bg.png');
+    expect(assertWritePath('game/background/bg.png', 'delete')).toBe('game/background/bg.png');
+    expect(assertWritePath('game/vocal/voice.ogg', 'replace')).toBe('game/vocal/voice.ogg');
+    expect(assertWritePath('game/vocal/voice.ogg', 'delete')).toBe('game/vocal/voice.ogg');
+    expect(isAssetTargetPath('game/vocal/voice.ogg')).toBe(true);
+    expect(isAssetTargetPath('game/scene/start.txt')).toBe(false);
+    expect(isAssetTargetPath('game/config.txt')).toBe(false);
+
     expect(() => assertWritePath('game/config.txt', true)).toThrowError(
       expect.objectContaining({ code: 'PATH_INVALID' })
     );
-    expect(() => assertWritePath('game/background/bg.png', false)).toThrowError(
+    expect(() => assertWritePath('game/config.txt', 'delete')).toThrowError(
+      expect.objectContaining({ code: 'PATH_INVALID' })
+    );
+    expect(() => assertWritePath('game/scene/start.txt', 'delete')).toThrowError(
       expect.objectContaining({ code: 'PATH_INVALID' })
     );
 
@@ -140,7 +152,9 @@ describe('write targets', () => {
       .toThrowError(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
     expect(() => stagingRelative('game/scene/start.txt', BATCH_ID, -1))
       .toThrowError(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
-    expect(() => stagingRelative('game/scene/start.txt', BATCH_ID, WRITE_LIMITS.maxFiles))
+    expect(stagingRelative('game/vocal/a.ogg', BATCH_ID, WRITE_LIMITS.maxFiles))
+      .toBe(`game/vocal/.wgmcp-${BATCH_ID}-${WRITE_LIMITS.maxFiles}.tmp`);
+    expect(() => stagingRelative('game/scene/start.txt', BATCH_ID, ASSET_BATCH_LIMITS.maxFiles))
       .toThrowError(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
   });
 

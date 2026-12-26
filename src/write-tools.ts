@@ -6,7 +6,7 @@ import { getProject } from './config.js';
 import { inspectSource } from './assets/source.js';
 import { WriteCoordinator, type CoordinatorOptions } from './changes/coordinator.js';
 import { BusinessWriteService, type BusinessOperation } from './changes/business.js';
-import { WRITE_LIMITS, type ApplyResult } from './changes/types.js';
+import { ASSET_BATCH_LIMITS, WRITE_LIMITS, type ApplyResult } from './changes/types.js';
 import { assertWritePath } from './changes/targets.js';
 import type { AppConfig } from './types.js';
 import { planLive2dImport } from './live2d/import.js';
@@ -21,13 +21,18 @@ const key = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
 const packageRoot = z.string().max(1024);
 const annotation = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
 const readAnnotation = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-const edit = z.object({ start: z.number().int().min(0).describe('Zero-based UTF-16 offset in the original decoded text, excluding UTF-8 BOM.'), end: z.number().int().min(0).describe('Exclusive UTF-16 end offset in that same original text.'), text: z.string().max(WRITE_LIMITS.maxFileBytes) }).strict();
-export const operation = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('create_scene'), path: relative.describe('Relative to game/scene, ending .txt; parent directory must exist.'), text: z.string().max(WRITE_LIMITS.maxFileBytes) }).strict(),
-  z.object({ type: z.literal('edit_scene'), path: relative.describe('Relative to game/scene, ending .txt.'), expectedRevision: revision, edits: z.array(edit).min(1).max(256) }).strict(),
-  z.object({ type: z.literal('edit_config'), expectedRevision: revision, updates: z.array(z.object({ key: z.string().min(1).max(128), value: z.string().max(WRITE_LIMITS.maxFileBytes) }).strict()).min(1).max(64) }).strict(),
-  z.object({ type: z.literal('import_asset'), kind: z.enum(['background', 'figure', 'bgm', 'vocal', 'video']), path: relative.describe('Relative to game/<kind>; new file only, parent directory must exist.'), sourceId: id, sourcePath: relative.describe('Relative to the configured sourceId root.'), expectedSourceRevision: revision }).strict()
-]);
+const assetKind = z.enum(['background', 'figure', 'bgm', 'vocal', 'video']);
+const edit = z.object({ start: z.number().int().min(0).describe('UTF-16 start offset, excl. BOM.'), end: z.number().int().min(0).describe('UTF-16 end offset.'), text: z.string().max(WRITE_LIMITS.maxFileBytes) }).strict();
+const replaceEdit = z.object({ target: z.string().min(1).max(WRITE_LIMITS.maxFileBytes), replacement: z.string().max(WRITE_LIMITS.maxFileBytes), occurrence: z.literal('unique').optional() }).strict();
+const lineEdit = z.object({ startLine: z.number().int().min(1), endLine: z.number().int().min(1), text: z.string().max(WRITE_LIMITS.maxFileBytes) }).strict();
+const createSceneOp = z.object({ type: z.literal('create_scene'), path: relative.describe('Rel to game/scene, .txt.'), text: z.string().max(WRITE_LIMITS.maxFileBytes) }).strict();
+const editSceneOp = z.object({ type: z.literal('edit_scene'), path: relative.describe('Rel to game/scene, .txt.'), expectedRevision: revision, edits: z.array(edit).min(1).max(256).optional(), replaceEdits: z.array(replaceEdit).min(1).max(256).optional(), lineEdits: z.array(lineEdit).min(1).max(256).optional() }).strict();
+const editConfigOp = z.object({ type: z.literal('edit_config'), expectedRevision: revision, updates: z.array(z.object({ key: z.string().min(1).max(128), value: z.string().max(WRITE_LIMITS.maxFileBytes) }).strict()).min(1).max(64) }).strict();
+const importAssetOp = z.object({ type: z.literal('import_asset'), kind: assetKind, path: relative.describe('Rel to game/<kind>; new only.'), sourceId: id, sourcePath: relative, expectedSourceRevision: revision }).strict();
+const replaceAssetOp = z.object({ type: z.literal('replace_asset'), kind: assetKind, path: relative.describe('Rel to game/<kind>; existing.'), expectedTargetRevision: revision, sourceId: id, sourcePath: relative, expectedSourceRevision: revision }).strict();
+const deleteAssetOp = z.object({ type: z.literal('delete_asset'), kind: assetKind, path: relative.describe('Rel to game/<kind>; existing.'), expectedRevision: revision }).strict();
+export const firstBuildOperation = z.discriminatedUnion('type', [createSceneOp, editSceneOp, editConfigOp, importAssetOp]);
+export const operation = z.discriminatedUnion('type', [createSceneOp, editSceneOp, editConfigOp, importAssetOp, replaceAssetOp, deleteAssetOp]);
 
 /** Convert private storage paths to opaque batch-local identifiers. */
 function publicApply(value: ApplyResult) {
@@ -60,8 +65,15 @@ export function registerWriteTools(server: McpServer, config: AppConfig, options
   server.registerTool('asset_source_list', { description: 'List configured local asset source identifiers, without physical paths.', inputSchema: z.object({}).strict(), annotations: readAnnotation }, () => result(() => ({ sources: config.sources.map(source => ({ id: source.id })) })));
   server.registerTool('asset_source_inspect', { description: 'Inspect a registered local source file: raw-byte revision and size only. No binary content, downloads or writes.', inputSchema: z.object({ sourceId: id, path: relative }).strict(), annotations: readAnnotation }, args => result(() => inspectSource(config, args.sourceId, args.path)));
   server.registerTool('write_session_begin', {
-    description: 'Only call after a fresh explicit USER reply confirming successful save and exit from ALL editor pages for this project. Ask using the client user interaction first. Never invent the reply or turn a generated boolean into confirmation. Records an attestation, not automatic dirty-state detection. One reply covers the declared batch paths.',
-    inputSchema: z.object({ projectId: id, paths: z.array(relative.describe('Exact project-relative target, e.g. game/scene/start.txt, game/background/new.png, game/config.txt.')).min(1).max(WRITE_LIMITS.maxFiles), decision: z.enum(['saved-and-editors-closed', 'not-ready']), statement: z.string().trim().min(1).max(2048).describe('The current user reply; never fabricate it or copy an expired handoff.') }).strict(), annotations: { ...annotation, destructiveHint: false }
+    description: 'Only call after a fresh explicit USER reply confirming save and exit from ALL editor pages for this project. Records an attestation, not automatic dirty-state detection. Provide exact paths and/or asset-only pathPrefixes.',
+    inputSchema: z.object({
+      projectId: id,
+      paths: z.array(relative.describe('Exact target, e.g. game/scene/start.txt, game/config.txt.')).min(1).max(ASSET_BATCH_LIMITS.maxFiles).optional(),
+      pathPrefixes: z.array(relative.describe('Asset dir prefix only, e.g. game/vocal/*; never game/scene/* or game/config.txt.')).min(1).max(16).optional(),
+      decision: z.enum(['saved-and-editors-closed', 'not-ready']),
+      statement: z.string().trim().min(1).max(2048).describe('Current user reply; never fabricate or reuse.')
+    }).strict(),
+    annotations: { ...annotation, destructiveHint: false }
   }, args => result(async () => {
     getProject(config, args.projectId);
     if (args.decision !== 'saved-and-editors-closed') {
@@ -73,16 +85,25 @@ export function registerWriteTools(server: McpServer, config: AppConfig, options
       }
       throw new AppError('HANDOFF_REQUIRED', 'Save successfully and leave all editing pages before handing over. Existing handoffs for this project were revoked; no new session was created.');
     }
+    const paths = args.paths ?? [];
+    const pathPrefixes = args.pathPrefixes;
+    if (paths.length === 0 && (!pathPrefixes || pathPrefixes.length === 0)) {
+      throw new AppError('INVALID_ARGUMENT', 'Provide at least one path or pathPrefix.');
+    }
     if (sessions.size >= 32) throw new AppError('LIMIT_EXCEEDED', 'End existing handoff sessions before creating more.');
-    for (const path of args.paths) { try { assertWritePath(path, false); } catch { assertWritePath(path, true); } }
+    for (const path of paths) {
+      try { assertWritePath(path, 'create'); } catch {
+        try { assertWritePath(path, 'replace'); } catch { assertWritePath(path, 'delete'); }
+      }
+    }
     const { coordinator } = await getRuntime();
-    const session = coordinator.sessions.begin(ownerId, args.projectId, { source: 'user-message', statement: args.statement }, args.paths);
-    sessions.set(session.id, { projectId: args.projectId, paths: [...args.paths], batches: [] });
-    return { sessionId: session.id, projectId: session.projectId, paths: session.paths, expiresAt: session.expiresAt, userAttested: true, automaticDirtyCheck: false, reminder: 'Keep all editor pages closed until this session is ended. This is a user statement, not a technical editor lock.' };
+    const session = coordinator.sessions.begin(ownerId, args.projectId, { source: 'user-message', statement: args.statement }, paths, undefined, pathPrefixes);
+    sessions.set(session.id, { projectId: args.projectId, paths: [...session.paths], batches: [] });
+    return { sessionId: session.id, projectId: session.projectId, paths: session.paths, ...(session.pathPrefixes ? { pathPrefixes: session.pathPrefixes } : {}), expiresAt: session.expiresAt, userAttested: true, automaticDirtyCheck: false, reminder: 'Keep all editor pages closed until this session is ended. This is a user statement, not a technical editor lock.' };
   }));
-  server.registerTool('change_plan', { description: 'Review create_scene/edit_scene/import_asset/edit_config candidates. Without a handoff returns a non-committable draft. With a fresh handoff rereads targets and stores a version-bound plan. Source files are imported before scene/config changes. Does not modify game files.', inputSchema: z.object({ projectId: id, sessionId: uuid.optional(), operations: z.array(operation).min(1).max(WRITE_LIMITS.maxFiles) }).strict(), annotations: { ...annotation, destructiveHint: false } }, args => result(async () => {
+  server.registerTool('change_plan', { description: 'Review create/edit scenes, edit config, and import/replace/delete assets. Pure-asset batches allow up to 128 ops; mixed batches allow 32. Without sessionId returns a draft. Pass responseMode="compact" for concise summaries. Does not modify game files.', inputSchema: z.object({ projectId: id, sessionId: uuid.optional(), operations: z.array(operation).min(1).max(ASSET_BATCH_LIMITS.maxFiles), responseMode: z.enum(['full', 'compact']).optional() }).strict(), annotations: { ...annotation, destructiveHint: false } }, args => result(async () => {
     const { business } = await getRuntime();
-    return business.plan(args.projectId, args.sessionId, args.operations as BusinessOperation[]);
+    return business.plan(args.projectId, args.sessionId, args.operations as BusinessOperation[], args.responseMode ?? 'full');
   }));
   server.registerTool('change_apply', { description: 'Apply a reviewed plan within the current user handoff, after source/target revision checks and backups. Reuse the same idempotency key only for the same plan. Partial/uncertain outcomes require inspection; never automatically overwrite or force conflicts.', inputSchema: z.object({ sessionId: uuid, planId: uuid, idempotencyKey: key }).strict(), annotations: { ...annotation, idempotentHint: true } }, args => result(async () => {
     const { business } = await getRuntime();
@@ -132,7 +153,7 @@ export function registerWriteTools(server: McpServer, config: AppConfig, options
     const offset = args.offset ?? 0, limit = args.limit ?? 10;
     return { batches: pending.batches.slice(offset, offset + limit), total: pending.batches.length, nextOffset: offset + limit < pending.batches.length ? offset + limit : null, unreadableRecords: pending.unreadableRecords, lock };
   }));
-  server.registerTool('recovery_restore', { description: 'Restore ONLY files explicitly selected by the user after recovery_inspect and a fresh save/leave handoff. Check their current revisions and verified backups; back up current content first. Never remove created files or overwrite later edits.', inputSchema: z.object({ projectId: id, sessionId: uuid, batchId: uuid, selected: z.array(z.object({ path: relative, expectedRevision: revision }).strict()).min(1).max(WRITE_LIMITS.maxFiles), idempotencyKey: key }).strict(), annotations: { ...annotation, idempotentHint: true } }, args => result(async () => {
+  server.registerTool('recovery_restore', { description: 'Restore ONLY files explicitly selected by the user after recovery_inspect and a fresh handoff. Pass expectedRevision=null for deleted assets that are absent on disk. Backs up current content before overwriting.', inputSchema: z.object({ projectId: id, sessionId: uuid, batchId: uuid, selected: z.array(z.object({ path: relative, expectedRevision: revision.nullable() }).strict()).min(1).max(ASSET_BATCH_LIMITS.maxFiles), idempotencyKey: key }).strict(), annotations: { ...annotation, idempotentHint: true } }, args => result(async () => {
     const { coordinator } = await getRuntime();
     const outcome = await coordinator.restore(ownerId, args.sessionId, args.projectId, args.batchId, args.selected, args.idempotencyKey);
     const session = sessions.get(args.sessionId);

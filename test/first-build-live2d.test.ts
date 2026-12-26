@@ -160,7 +160,8 @@ describe('Live2D import inside isolated first build', () => {
     expect(d1.bundleRevision).not.toBe(d2.bundleRevision);
   });
 
-  it('imports a curated Live2D model in one batch, validates scene usage, and serves proper MIME types on preview', async () => {
+  // Exercises full real stdio MCP + isolated disk template copy + Live2D import + HTTP preview.
+  it('imports a curated Live2D model in one batch, validates scene usage, and serves proper MIME types on preview', { timeout: 45_000 }, async () => {
     await put(source, 'cubism/sakiko.model3.json', JSON.stringify({
       Version: 3,
       FileReferences: {
