@@ -88,7 +88,42 @@ export function normalizeTerreUrl(input: string): string {
   return parsed.origin;
 }
 
-export async function inspectTerre(project: ProjectConfig): Promise<TerreInspection> {
+async function probeApi(baseUrl: string) {
+  let apiTestResponse: HttpTextResponse;
+  try {
+    apiTestResponse = await getText(baseUrl, '/api/test');
+  } catch (error) {
+    const responded = error instanceof TerreRequestError && error.responded;
+    return { failed: true, responded } as const;
+  }
+
+  const apiTestOk =
+    apiTestResponse.status === 200 && apiTestResponse.body === API_TEST_SIGNATURE;
+
+  let openApiOk = false;
+  try {
+    const openApiResponse = await getText(baseUrl, '/api-json');
+    openApiOk =
+      openApiResponse.status === 200 && isCompatibleOpenApi(openApiResponse.body);
+  } catch {
+    // A failed OpenAPI check still allows inspection of the individual mapping.
+  }
+  return { failed: false, apiTestOk, openApiOk } as const;
+}
+
+// One cache per diagnostic run. Share in-flight probes, never project mappings.
+export function createTerreBatchInspector() {
+  const probes = new Map<string, ReturnType<typeof probeApi>>();
+  return (project: ProjectConfig) => inspectTerre(project, baseUrl => {
+    const existing = probes.get(baseUrl);
+    if (existing) return existing;
+    const pending = probeApi(baseUrl);
+    probes.set(baseUrl, pending);
+    return pending;
+  });
+}
+
+export async function inspectTerre(project: ProjectConfig, probe = probeApi): Promise<TerreInspection> {
   const hasMapping = Boolean(project.terreGameDir?.trim());
   const capabilities = initialCapabilities(hasMapping);
   let mappingStatus: TerreMappingStatus = hasMapping ? 'unverified' : 'not_configured';
@@ -99,33 +134,15 @@ export async function inspectTerre(project: ProjectConfig): Promise<TerreInspect
 
   const baseUrl = normalizeTerreUrl(project.terreUrl);
 
-  let apiTestResponse: HttpTextResponse;
-  try {
-    apiTestResponse = await getText(baseUrl, '/api/test');
-  } catch (error) {
-    const responded = error instanceof TerreRequestError && error.responded;
+  const health = await probe(baseUrl);
+  if (health.failed) {
     capabilities.apiTest = 'unavailable';
-    return inspectionResult(
-      responded ? 'responded' : 'no_response',
-      capabilities,
-      mappingStatus,
-      responded ? 'incompatible' : 'unknown',
-    );
+    return inspectionResult(health.responded ? 'responded' : 'no_response', capabilities,
+      mappingStatus, health.responded ? 'incompatible' : 'unknown');
   }
-
-  const apiTestOk =
-    apiTestResponse.status === 200 && apiTestResponse.body === API_TEST_SIGNATURE;
+  const { apiTestOk, openApiOk } = health;
   capabilities.apiTest = apiTestOk ? 'available' : 'unavailable';
-
-  let openApiOk = false;
-  try {
-    const openApiResponse = await getText(baseUrl, '/api-json');
-    openApiOk =
-      openApiResponse.status === 200 && isCompatibleOpenApi(openApiResponse.body);
-    capabilities.openApi = openApiOk ? 'available' : 'unavailable';
-  } catch {
-    capabilities.openApi = 'unavailable';
-  }
+  capabilities.openApi = openApiOk ? 'available' : 'unavailable';
 
   if (hasMapping) {
     const encodedGameDir = encodeURIComponent(project.terreGameDir!);

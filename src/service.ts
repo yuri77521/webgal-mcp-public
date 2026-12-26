@@ -103,7 +103,7 @@ function terreNextStep(terre: TerreInspection): string | undefined {
 
 export class ReadService {
   constructor(private readonly config: AppConfig) {}
-  async status(projectId?: string) {
+  async status(projectId?: string, inspect: (project: ProjectConfig) => Promise<TerreInspection> = inspectTerre) {
     const status = { stage: 'P1', readOnly: true, writable: false, editorState: 'unknown', projectCount: this.config.projects.length };
     if (!projectId) {
       const nextStep = status.projectCount > 0
@@ -113,7 +113,7 @@ export class ReadService {
     }
 
     const project = getProject(this.config, projectId);
-    const [projectFiles, terre] = await Promise.all([checkProjectFiles(project), inspectTerre(project)]);
+    const [projectFiles, terre] = await Promise.all([checkProjectFiles(project), inspect(project)]);
     const nextSteps = projectFiles.readable ? [] : [projectFileNextStep(projectFiles.errorCode)];
     const terreStep = terreNextStep(terre);
     if (terreStep) nextSteps.push(terreStep);

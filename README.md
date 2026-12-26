@@ -98,6 +98,8 @@ npm ci
 npm run build
 ```
 
+建好本机配置后，运行 `node dist/cli.js doctor --config ./webgal-mcp.local.json`。即使 MCP 无法启动，也能检查目录和 Terre 连接。缺失工程会使连接降为只读，修复后请重启。
+
 详细的配置格式、各客户端接入方法、Live2D 导入说明和常见报错排查，请查阅对应文档：
 
 - [工具参考与手动安装（含 Codex 接入、受控写入、Live2D）](docs/tool-reference.md)

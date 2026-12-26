@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import packageInfo from '../package.json' with { type: 'json' };
 import { publicError, AppError } from './errors.js';
+import type { RootIssue } from './config.js';
 import { ReadService, ASSET_DIRS } from './service.js';
 import { PROJECT_SCAN_LIMITS } from './project-scan.js';
 import { LIMITS, type AppConfig } from './types.js';
@@ -38,13 +39,17 @@ export function serverInstructions(writeToolsEnabled: boolean, firstBuildEnabled
   ].join('\n');
 }
 
-export function createServer(config: AppConfig, options: WriteToolOptions = {}) {
+export function createServer(config: AppConfig, options: WriteToolOptions & { issues?: RootIssue[] } = {}) {
   config = structuredClone(config);
-  const writeToolsEnabled = Boolean(options.stateRoot);
+  const issues = options.issues ?? [];
+  const writeToolsEnabled = Boolean(options.stateRoot) && issues.length === 0;
   const firstBuildEnabled = writeToolsEnabled && Boolean(config.firstBuild);
+  const instructions = issues.length
+    ? '配置中有工程目录缺失。当前连接仅可读取有效工程。请先运行 webgal_status，修复配置后重启连接。'
+    : serverInstructions(writeToolsEnabled, firstBuildEnabled);
   const server = new McpServer(
     { name: packageInfo.name, version: packageInfo.version },
-    { instructions: serverInstructions(writeToolsEnabled, firstBuildEnabled) },
+    { instructions },
   );
   const service = new ReadService(config);
   async function result(operation: () => unknown | Promise<unknown>) {
@@ -66,6 +71,12 @@ export function createServer(config: AppConfig, options: WriteToolOptions = {}) 
     annotations,
   }, args => result(async () => {
     const status = await service.status(args.projectId);
+    if (issues.length) {
+      return {
+        ...status, issues, writeToolsEnabled: false, handoffRequired: true,
+        nextSteps: ['工程目录缺失，当前连接只读。用 doctor --config 检查配置，修复路径或移除失效登记后重启连接。', ...status.nextSteps],
+      };
+    }
     const writeNextStep = writeToolsEnabled
       ? '每批写入前，请用户在 Terre 中成功保存、关闭该工程的所有编辑页，再明确确认本批交接。'
       : '如需修改文件，在 MCP 启动参数中添加 --state-root，指定与所有工程和素材目录分开的私有目录，再重启 MCP 连接。';

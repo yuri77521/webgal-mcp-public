@@ -153,11 +153,13 @@ async function resolveConfiguredRoot(root: string, configDirectory: string): Pro
     }
     return resolved;
   } catch (error) {
-    if (error instanceof AppError) {
-      throw error;
-    }
+    if (isNodeError(error, ['ENOENT'])) throw new MissingRoot();
     invalidConfig();
   }
+}
+
+class MissingRoot extends AppError {
+  constructor() { super('INVALID_CONFIG', 'Configuration is invalid.'); }
 }
 
 function assertUniqueIds(ids: string[]): void {
@@ -194,6 +196,21 @@ function validateTerreMapping(project: ProjectConfig): ProjectConfig {
 }
 
 export async function loadConfig(configPath: string): Promise<AppConfig> {
+  return (await inspectConfig(configPath, 'strict')).config;
+}
+
+export class InvalidFirstBuildConfig extends AppError {
+  constructor() { super('INVALID_CONFIG', 'Check configuration field: firstBuild'); }
+}
+
+export interface RootIssue {
+  field: string;
+  code: 'ROOT_MISSING' | 'ROOT_INVALID';
+}
+
+// Only the server may continue with partial access, and only in read-only mode.
+export async function inspectConfig(configPath: string, mode: 'strict' | 'server' | 'doctor') {
+  const issues: RootIssue[] = [];
   const absoluteConfigPath = path.resolve(configPath);
   const configDirectory = path.dirname(absoluteConfigPath);
   const rawText = await readConfigText(absoluteConfigPath);
@@ -207,42 +224,56 @@ export async function loadConfig(configPath: string): Promise<AppConfig> {
 
   const parsed = configSchema.safeParse(parsedJson);
   if (!parsed.success) {
+    if (mode === 'doctor') {
+      if (parsed.error.issues.some(issue => issue.path[0] === 'firstBuild')) throw new InvalidFirstBuildConfig();
+      // Use schema-owned field names only. Never return raw Zod messages or input values.
+      const field = parsed.error.issues[0]?.path.map(key => typeof key === 'number' ? `[${key}]` : `.${String(key)}`).join('').slice(1);
+      if (field) throw new AppError('INVALID_CONFIG', `Check configuration field: ${field}`);
+    }
     invalidConfig();
   }
 
   assertUniqueIds(parsed.data.projects.map((project) => project.id));
   assertUniqueIds(parsed.data.sources.map((source) => source.id));
 
+  async function resolve(root: string, field: string, project = false) {
+    try {
+      return await resolveConfiguredRoot(root, configDirectory);
+    } catch (error) {
+      const missing = error instanceof MissingRoot;
+      if (mode !== 'doctor' && !(mode === 'server' && project && missing)) throw error;
+      issues.push({ field, code: missing ? 'ROOT_MISSING' : 'ROOT_INVALID' });
+      return undefined;
+    }
+  }
+
   const projects: ProjectConfig[] = [];
-  for (const project of parsed.data.projects) {
-    const validatedProject = validateTerreMapping(project);
-    projects.push({
-      ...validatedProject,
-      root: await resolveConfiguredRoot(validatedProject.root, configDirectory)
-    });
+  for (const [index, project] of parsed.data.projects.entries()) {
+    const validated = validateTerreMapping(project);
+    const root = await resolve(project.root, `projects[${index}].root`, true);
+    if (root) projects.push({ ...validated, root });
   }
-
   const sources: SourceConfig[] = [];
-  for (const source of parsed.data.sources) {
-    sources.push({
-      ...source,
-      root: await resolveConfiguredRoot(source.root, configDirectory)
-    });
+  for (const [index, source] of parsed.data.sources.entries()) {
+    const root = await resolve(source.root, `sources[${index}].root`);
+    if (root) sources.push({ ...source, root });
   }
 
-  const firstBuild = parsed.data.firstBuild;
-  return {
-    version: 1,
-    projects,
-    sources,
-    ...(firstBuild ? {
-      firstBuild: {
-        root: await resolveConfiguredRoot(firstBuild.root, configDirectory),
-        templateRoot: await resolveConfiguredRoot(firstBuild.templateRoot, configDirectory),
-        terreGamesRoots: await Promise.all(firstBuild.terreGamesRoots.map(root => resolveConfiguredRoot(root, configDirectory)))
-      }
-    } : {})
-  };
+  const config: AppConfig = { version: 1, projects, sources };
+  const first = parsed.data.firstBuild;
+  if (first) {
+    const root = await resolve(first.root, 'firstBuild.root');
+    const templateRoot = await resolve(first.templateRoot, 'firstBuild.templateRoot');
+    const terreGamesRoots = [];
+    for (const [index, dir] of first.terreGamesRoots.entries()) {
+      const resolved = await resolve(dir, `firstBuild.terreGamesRoots[${index}]`);
+      if (resolved) terreGamesRoots.push(resolved);
+    }
+    if (root && templateRoot && terreGamesRoots.length === first.terreGamesRoots.length) {
+      config.firstBuild = { root, templateRoot, terreGamesRoots };
+    }
+  }
+  return { config, issues };
 }
 
 export function getProject(config: AppConfig, id: string): ProjectConfig {
