@@ -149,8 +149,8 @@ async function prepareFirstBuild() {
     firstBuild: { root: 'out', templateRoot: ok.root, terreGamesRoots: [] } }));
 }
 
-async function checkBoth(state: string, expected: string) {
-  const before = await readdir(path.join(dir, 'out'));
+async function checkBoth(state: string, expected: string, workspace = path.join(dir, 'out')) {
+  const before = await readdir(workspace);
   const result = run('doctor', '--config', file, '--skills-dir', dir, '--state-root', state);
   const report = JSON.parse(result.stdout).config;
   const client = new Client({ name: 'first-build-regression', version: '1' });
@@ -164,7 +164,7 @@ async function checkBoth(state: string, expected: string) {
     expect.soft(reply.structuredContent).toMatchObject({ error: { code: expected } });
     expect.soft(result.status).toBe(1);
     expect.soft(report).toMatchObject({ firstBuildStatus: 'invalid', issues: [{ code: expected }] });
-    expect(await readdir(path.join(dir, 'out'))).toEqual(before);
+    expect(await readdir(workspace)).toEqual(before);
   } finally {
     await client.close();
   }
@@ -193,6 +193,22 @@ it('rejects a lexical overlap even if a junction points outside the workspace', 
   const alias = path.join(dir, 'out', 'escape');
   await symlink(outside, alias, 'junction');
   await checkBoth(path.join(alias, 'state'), 'FIRST_BUILD_ROOT_OVERLAP');
+  expect(await readdir(outside)).toEqual([]);
+});
+
+it('rejects traversal through the workspace even when both its parent and child are aliases', async () => {
+  await prepareFirstBuild();
+  const outside = path.join(dir, 'outside');
+  const parent = path.join(dir, 'parent');
+  await mkdir(outside);
+  await mkdir(parent);
+  await rename(path.join(dir, 'out'), path.join(parent, 'out'));
+  await symlink(parent, path.join(dir, 'parent-alias'), 'junction');
+  await symlink(outside, path.join(parent, 'out', 'escape'), 'junction');
+  await writeFile(file, JSON.stringify({ version: 1, projects: [],
+    firstBuild: { root: 'parent/out', templateRoot: ok.root, terreGamesRoots: [] } }));
+  await checkBoth(path.join(dir, 'parent-alias', 'out', 'escape', 'state'), 'FIRST_BUILD_ROOT_OVERLAP',
+    path.join(parent, 'out'));
   expect(await readdir(outside)).toEqual([]);
 });
 

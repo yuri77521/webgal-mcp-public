@@ -26,6 +26,23 @@ export async function hasTemplateFile(root: string, entry: typeof TEMPLATE_FILES
   return false;
 }
 
+// A short Windows path or junction can alias the workspace's parent, then a
+// second junction can lead back out. Neither endpoint alone reveals that walk.
+async function crossesWorkspace(root: string, requested: string): Promise<boolean> {
+  let parent = path.dirname(requested);
+  while (parent !== path.dirname(parent)) {
+    try {
+      if (within(root, await realpath(parent))) return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new AppError('STATE_ROOT_INVALID', 'The state root parent could not be resolved.');
+      }
+    }
+    parent = path.dirname(parent);
+  }
+  return false;
+}
+
 export async function assertIsolatedRoot(config: AppConfig, location: FirstBuildConfig, stateRoot?: string) {
   const { root, templateRoot, terreGamesRoots } = location;
   const protectedRoots = [templateRoot, ...terreGamesRoots,
@@ -35,7 +52,8 @@ export async function assertIsolatedRoot(config: AppConfig, location: FirstBuild
     protectedRoots.push(requested, await resolveStateRootCandidate(requested));
   }
   if (path.relative(root, await realpath(root)) !== '' ||
-      protectedRoots.some(other => within(root, other) || within(other, root))) {
+      protectedRoots.some(other => within(root, other) || within(other, root)) ||
+      (stateRoot !== undefined && await crossesWorkspace(root, path.resolve(stateRoot)))) {
     throw new AppError('FIRST_BUILD_ROOT_OVERLAP', '首版工作区必须与模板、素材库、Terre 工程和普通写入状态分开。');
   }
 }
