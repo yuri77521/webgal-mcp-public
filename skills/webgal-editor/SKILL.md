@@ -15,7 +15,7 @@ Use the registered webgal MCP and Node.js 24. The source of truth is the current
 
 从最终候选 TXT 用工程对应的 WebGAL parser 读回每页正文，按顺序拼回认可文本，另核对姓名。只排除已约定的结构分隔；出现首个差异就定位修正。遇到转义、注音、样式或变量时分别核对脚本含义和实际显示。Chrome 抽查最长页、最宽混排页及对白转旁白处（可重合）：关 AUTO，等末字完全显现，亲看正常游戏截图中首末字、姓名框与控制列，再手动翻页。回想和 `scene_validate` 的命令摘要不能替代这两项检查。
 
-拆带语音或条件的句子时，核对每页是否还在同一分支。整句录音只触发一次；确认翻页时不会无意截断。若已有分句录音，按对应文本绑定。听完整句才发生的反应留在末页之后。只改音乐或立绘时保留原文分页。
+拆带语音或条件的句子时，核对每页是否还在同一分支。生成或新拆分的配音须按最终分页 1:1 命名与绑定（如 `F2185_p1`、`F2185_p2`），每页各挂自己的 `-vocal=`，禁止多页共用同一条长音频；若是既有的未拆分整句录音，则只触发一次并确认翻页时不会无意截断。听完整句才发生的反应留在末页之后。只改音乐或立绘时保留原文分页。
 
 ## 从 Tester 定位问题
 
@@ -41,7 +41,9 @@ For start/switch/stop insertions, use the local helper's `mode: "bgm"` with the 
 
 For a sequence of entrances, reactions and exits, trace the active ID, slot and transforms along the saved path, including earlier changes in the candidate. Place cues in dialogue gaps. Keep the original expression through the complete triggering line; keep the departing actor visible through the farewell, absent during the wait and present again just before the return line. Clear named figures by active ID and anonymous figures by slot. For insertion-only work, removing the added cues must reproduce the original scene bytes.
 
-For an expression-only edit to an active PNG at its default transform in 4.6.7, use `changeFigureDiff` with its active ID or anonymous slot. Keep the pose and costume consistent. If `setTransform` has changed the figure, Ctrl fast-forward can reset its position and scale during `changeFigureDiff`. Use `changeFigure` with `-duration=0 -next`, repeating its active slot and any explicit ID. Carry over the figure's current `-exitDuration`, omit it if the figure uses the engine default, and use `0` only when the later exit should be a hard cut. Immediately restore the effective position, scale and other needed transform fields with `setTransform -duration=0 -keep -next`. Set `-target` to the active ID or `fig-left`, `fig-center` or `fig-right` for an anonymous figure. Keep implicit center implicit. Check a fixed body point, scale and the other figures both when clicking through and when holding Ctrl. See the [two-command example](../webgal-staging/references/figure-and-composition.md#已变换的-png-换表情).
+When inserting a full-screen Event CG, clear all active figure slots before switching to the CG with `changeBg`. On exit, explicitly restore the room background with `changeBg` before re-entering returning figures.
+
+For an expression-only edit to an active PNG in 4.6.7, do not use `changeFigureDiff` when `setTransform` is active—Ctrl fast-forward resets its position and scale. Pair `changeFigure` with `-duration=0 -next` (repeating its active slot and any explicit ID; carry over the current `-exitDuration`, omit it if using the engine default, and use `0` only when the later exit should be a hard cut) and an immediate `setTransform -duration=0 -keep -next` restoring the effective position, scale and other needed transform fields. Set `-target` to the active ID or `fig-left`, `fig-center` or `fig-right` for an anonymous figure; keep implicit center implicit. Reserve `changeFigureDiff` strictly for active PNGs confirmed at their unmodified default transform. Keep pose and costume consistent, and check a fixed body point, scale and the other figures both when clicking through and when holding Ctrl. See the [two-command example](../webgal-staging/references/figure-and-composition.md#已变换的-png-换表情).
 
 When the requested beat changes pose or facing, choose a suitable variant of the same character and outfit. When switching to that PNG or introducing one alongside an existing figure, measure both canvases and compare equivalent visible features. Use the [PNG calibration steps](../webgal-staging/references/figure-and-composition.md#多角色同框的-png-比例) to check scale, transparent margins and position. Preview from the preceding beat to verify the intended orientation and framing.
 

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { TextDecoder } from 'node:util';
 import { z } from 'zod';
-import { analyzeScene, parseGameConfig, type Diagnostic } from '../analysis.js';
+import { analyzeScene, parseGameConfig, readAudioHeaderSafe, type Diagnostic } from '../analysis.js';
 import { describeAssetSource, readSource } from '../assets/source.js';
 import { getProject } from '../config.js';
 import { editGameConfig, type ConfigUpdate } from '../edits/config.js';
@@ -453,25 +453,29 @@ export class BusinessWriteService {
     projectId: string,
     sessionId: string | undefined,
     operations: BusinessOperation[],
-    responseMode?: 'full'
+    responseMode?: 'full',
+    includeInfo?: boolean
   ): Promise<BusinessReview>;
   async plan(
     projectId: string,
     sessionId: string | undefined,
     operations: BusinessOperation[],
-    responseMode: 'compact'
+    responseMode: 'compact',
+    includeInfo?: boolean
   ): Promise<BusinessCompactReview>;
   async plan(
     projectId: string,
     sessionId: string | undefined,
     operations: BusinessOperation[],
-    responseMode: BusinessResponseMode
+    responseMode: BusinessResponseMode,
+    includeInfo?: boolean
   ): Promise<BusinessReview | BusinessCompactReview>;
   async plan(
     projectId: string,
     sessionId: string | undefined,
     operations: BusinessOperation[],
-    responseMode: BusinessResponseMode = 'full'
+    responseMode: BusinessResponseMode = 'full',
+    includeInfo = false
   ): Promise<BusinessReview | BusinessCompactReview> {
     if (typeof projectId !== 'string' || projectId === '') {
       invalidArgument('projectId must be a non-empty string.');
@@ -520,6 +524,21 @@ export class BusinessWriteService {
         .filter((operation) => operation.type === 'delete_asset')
         .map((operation) => casefold(targetPath(operation)))
     );
+    const modifiedAssetTargets = new Set(
+      normalized
+        .filter((operation) => (
+          operation.type === 'import_asset'
+          || operation.type === 'replace_asset'
+          || operation.type === 'delete_asset'
+        ))
+        .map((operation) => casefold(targetPath(operation)))
+    );
+    const plannedInspectAudio = (relative: string) => {
+      if (modifiedAssetTargets.has(casefold(relative))) {
+        return Promise.resolve(null);
+      }
+      return readAudioHeaderSafe(project.root, relative);
+    };
     const plannedExists = (relative: string): Promise<boolean> => {
       const folded = casefold(relative);
       if (deletedTargets.has(folded)) {
@@ -733,7 +752,8 @@ export class BusinessWriteService {
         const analysis = await analyzeScene(
           operation.text,
           operation.path,
-          plannedExists
+          plannedExists,
+          { inspectAudio: plannedInspectAudio, includeInfo }
         );
         diagnostics.push(...reviewDiagnostics(path, analysis.diagnostics));
         const review: BusinessReviewOperation = {
@@ -795,7 +815,8 @@ export class BusinessWriteService {
         const analysis = await analyzeScene(
           afterText,
           operation.path,
-          plannedExists
+          plannedExists,
+          { inspectAudio: plannedInspectAudio, includeInfo }
         );
         diagnostics.push(...reviewDiagnostics(path, analysis.diagnostics));
         const review: BusinessReviewOperation = {

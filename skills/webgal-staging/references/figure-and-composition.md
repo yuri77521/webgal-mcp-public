@@ -15,14 +15,15 @@
 | 演出意图 | 怎样安排 | 看什么 |
 | --- | --- | --- |
 | 一个人走近另一个人 | 指向移动者的 ID；匿名立绘指向当前槽位。结合双方槽位原点和活动偏移，选一个仍能看清两人轮廓的终点。普通单段位移的 x 是相对该槽位的目标偏移。 | 前一页建立原站位；移动时另一人及背景保持稳定。 |
-| 听完后变表情 | 对方最后一页仍保持原表情，玩家翻过该页才换图。普通 PNG 已经用 `setTransform` 移动、缩放或调色时，按下方配方换图并重申变换。以默认变换在场的普通 PNG 可用 `changeFigureDiff` 指向同一 ID 或槽位。 | 手点和 Ctrl 快进都比较换图前后的同一肩点或眼线，确认缩放、站位和旁人位置连续。图片尺寸相同也可能因为透明留边不同而跳动。 |
+| 听完后变表情 | 对方最后一页仍保持原表情，玩家翻过该页才换图。普通 PNG 已经用 `setTransform` 移动、缩放或调色时，禁用 `changeFigureDiff`，按下方配方用 `changeFigure` + `setTransform -duration=0 -keep -next` 成对重申。仅在确认目标 PNG 仍处于未修改默认变换时才可用 `changeFigureDiff` 指向同一 ID 或槽位。 | 手点和 Ctrl 快进都比较换图前后的同一肩点或眼线，确认缩放、站位和旁人位置连续。图片尺寸相同也可能因为透明留边不同而跳动。 |
 | 转身望向窗外 | 按窗户所在方向选能读出转身与视线的素材。在动作发生的节拍切换，沿用该角色的活动 ID 和槽位；按画布、透明留边和可比的可见部位复核 `position` 和 `scale`。 | 从前一拍手动预览到换图后的首个可读画面，检查方向、人物比例、站位、留边和旁人位置。涉及已变换的静态图也核对 Ctrl 快进。 |
 | 离开后回来 | 告别时仍在场，下一拍按活动 ID 清除。匿名对象清对应槽位。重入时明确图片、身份、槽位、缩放及可见性。 | 告别、缺席、回来三页各自能看出谁在场。 |
 | 观众逐渐注意到某人 | 先决定是否需要换景别。全景一起移动可对 `stage-main` 构图；单独移动背景用 `bg-main`。人物走动和整台推近各有各的目标。 | 留头顶和视线方向的空间，检查字幕区。按背景真实裁切余量检查四边；旋转或有过冲的缓动也看中途四角。 |
+| 插入全屏 Event CG | 切入前先清除所有在场立绘槽位（具名按活动 ID、匿名按槽位），再执行全屏 Event CG 的 `changeBg`。退场时先显式用 `changeBg` 恢复原房间背景，再让需要回场的立绘重新入场。 | 进场首帧不残留任何旧立绘；退场后背景与原房间一致，回场人物 ID、槽位、比例及旁人位置完整无缺。 |
 
 ### 已变换的 PNG 换表情
 
-4.6.7 在 Ctrl 快进经过 `changeFigureDiff` 时，已套用 `setTransform` 的静态立绘可能恢复默认位置和缩放。普通 PNG 单段靠近时，可用 `setTransform:{"position":{"x":-120}} -target=visitor -duration=240 -keep -next;`。等玩家翻过触发句的最后一页，在角色回应之前把换图与变换写成连续两行。下例保留角色当前的 `x=-120`、`y=140`、`scale=0.86` 和原设的 600 ms 退场淡出。
+4.6.7 在 Ctrl 快进经过 `changeFigureDiff` 时，已套用 `setTransform` 的静态立绘会被重置回默认位置和缩放——**禁用 `changeFigureDiff`，仅将其保留给确认处于未修改默认变换的在场 PNG**。普通 PNG 单段靠近时，可用 `setTransform:{"position":{"x":-120}} -target=visitor -duration=240 -keep -next;`。等玩家翻过触发句的最后一页，在角色回应之前把 `changeFigure` 与 `setTransform -duration=0 -keep -next` 写成连续两行。下例保留角色当前的 `x=-120`、`y=140`、`scale=0.86` 和原设的 600 ms 退场淡出。
 
 ```webgal
 changeFigure:smile.png -right -id=visitor -duration=0 -exitDuration=600 -next;
@@ -35,10 +36,10 @@ setTransform:{"position":{"x":-120,"y":140},"scale":{"x":0.86,"y":0.86}} -target
 
 ### 多角色同框的 PNG 比例
 
-WebGAL 4.6.7 先把整张 PNG 连同透明留边按 `min(舞台宽 / 画布宽, 舞台高 / 画布高)` 等比缩放，再套用 `setTransform.scale`。以高度为限制的立绘，人物显示高度占舞台高度的比例约为 `(人物原图像素高度 / 画布高度) × scale.y`。[静态立绘缩放实现](https://github.com/OpenWebGAL/WebGAL/blob/4.6.7/packages/webgal/src/Core/controller/stage/pixi/PixiController.ts#L561-L568)
+WebGAL 4.6.7 以 1440px 舞台高度做归一化：先把整张 PNG 连同透明留边按 `min(舞台宽 / 画布宽, 舞台高 / 画布高)`（高度受限时即 `1440 / 画布高`）等比缩放，再套用 `setTransform.scale`。因此，高度受限立绘在舞台上的归一化显示高度比例约为 `contentBBox.heightRatio × scale.y`（其中 `contentBBox.heightRatio = 人物非透明像素高度 / 画布高度`）。[静态立绘缩放实现](https://github.com/OpenWebGAL/WebGAL/blob/4.6.7/packages/webgal/src/Core/controller/stage/pixi/PixiController.ts#L561-L568)
 
-1. 多角色同框前，读取参与构图的 PNG 宽、高及非透明像素的上下边界。同景别可用人物可见高度；裁切、姿势或配件不同时，改用可比的头高、头宽或头肩区间。
-2. 选一张已校准的参考立绘。以「原图量测像素数 × 引擎等比缩放系数」计算每张图在 `scale=1` 时的尺寸。目标立绘的初始 `scale` 为「参考图的基准尺寸 × 参考图的 scale × 预期相对比例 ÷ 目标图的基准尺寸」。按角色设定和景深决定相对比例，用相同的 x、y 缩放维持比例。
+1. 多角色同框前，优先用 `asset_inspect` 读取每张参与构图 PNG 的画布尺寸与 `contentBBox.heightRatio`；工具不可用时再退回实测非透明像素的上下边界。同景别可用人物可见高度；裁切、姿势或配件不同时，改用可比的头高、头宽或头肩区间。
+2. 选一张已校准的参考立绘。按 1440px 高度归一化时，目标立绘的初始 `scale` 为 `参考图 contentBBox.heightRatio × 参考图 scale.y × 预期相对比例 ÷ 目标图 contentBBox.heightRatio`。若宽度受限或改用局部标志（如头肩），改按「量测像素数 × 引擎等比缩放系数」换算。按角色设定和景深决定相对比例，用相同的 x、y 缩放维持比例。
 3. 并排预览，对齐构图所需的头顶、眼线或脚底，再微调 `position` 和 `scale`。把校准后的槽位、`position`、`scale` 和适用的素材组记在项目工作草稿中，供同景别的跨场景演出复用。新差分的尺寸或留边变动时重新核对。
 
 同一室内先看主光方向、脸部亮度和肤色，再决定改背景还是某个角色。一次小调一个目标的亮度或饱和度，并记下离开当前光线时要恢复的值。回忆或逆光允许有叙事目的的色差。

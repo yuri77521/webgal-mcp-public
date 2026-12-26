@@ -167,6 +167,20 @@ describe('analyzeScene', () => {
           code: 'REFERENCE_REMOTE_NOT_CHECKED',
           severity: 'info',
         }),
+      ]),
+    );
+    expect(
+      result.diagnostics.some((diagnostic) => diagnostic.code === 'REFERENCE_NONE'),
+    ).toBe(false);
+
+    const withInfo = (await analyzeScene(
+      text,
+      'start.txt',
+      async (path) => path === 'game/vocal/voice.mp3',
+      { includeInfo: true },
+    )) as SceneResult;
+    expect(withInfo.diagnostics).toEqual(
+      expect.arrayContaining([
         expect.objectContaining({ code: 'REFERENCE_NONE', severity: 'info' }),
       ]),
     );
