@@ -5,6 +5,8 @@ webgal-mcp 的项目许可声明适用于其覆盖的项目内容。下列项目
 | 内容 | 适用条款和来源 |
 | --- | --- |
 | `@modelcontextprotocol/server` 和运行时依赖 `@modelcontextprotocol/core`，均为 2.4.0 | 包元数据为 Apache-2.0。仅在开发测试中使用的 `@modelcontextprotocol/client` 也来自同一 SDK。保留各包自带的 LICENSE，包括其中的 MIT 及文档 CC BY 4.0 声明。 [MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) |
+| `pngjs` 7.0.0，开发类型 `@types/pngjs` 6.0.5 | MIT。用于在本机读取播放截图像素，保留各包附带的许可。[pngjs](https://github.com/pngjs/pngjs) · [类型声明](https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/pngjs) |
+| `playwright-core` 1.66.1 | Apache-2.0。用于本机 Chrome 播放检查，浏览器由用户另行安装。[Playwright](https://github.com/microsoft/playwright) |
 | `webgal-parser` 4.6.7 | MPL-2.0。该 npm 包标注 MPL-2.0，许可全文及对应源码可在 WebGAL 的 4.6.7 版本查阅。 [上游许可](https://github.com/OpenWebGAL/WebGAL/blob/4.6.7/LICENSE) · [解析器源码](https://github.com/OpenWebGAL/WebGAL/tree/4.6.7/packages/parser) |
 | `zod` 4.6.7 | MIT。原署名为 Copyright (c) 2025 Colin McDonnell。完整许可随上游包提供。 [Zod](https://github.com/colinhacks/zod) |
 | [CLA.md](CLA.md) | 改编自 Project Harmony 的 HA-CLA-I v1.0，沿用 CC BY 3.0 Unported。原模板、许可和修改记录见该文件。 [Harmony 原模板](https://www.harmonyagreements.org/docs/ha-cla-i-v1.pdf) |

@@ -17,6 +17,12 @@ Use the registered webgal MCP and Node.js 24. The source of truth is the current
 
 拆带语音或条件的句子时，核对每页是否还在同一分支。整句录音只触发一次；确认翻页时不会无意截断。若已有分句录音，按对应文本绑定。听完整句才发生的反应留在末页之后。只改音乐或立绘时保留原文分页。
 
+## 从 Tester 定位问题
+
+如收到 [Tester](../webgal-tester/SKILL.md) 报告，先核对保存工程与实际预览。用 `scene_read` 重新读取目标场景，按上下文确认唯一候选和实际触发指令。向 `scripts/local-edit.mjs` 的标准输入传入 JSON，字段为 `mode: "tester-draft"`、`projectId`、本次磁盘快照 `scene`、该页的整个 `source` 对象、已核对的完整原文 `before` 和认可的替换 `after`。默认选中对白，修改演出时另传候选指令的 `cueLine`。仅接受带 linear-prefix 证据的静态开场对白。报告不唯一、使用了动态文本、文件路径或版本不同、原文不符时停止并手工定位。
+
+该操作只生成草案。后续仍需预览差异、保存交接与计划审批。完成后让 Tester 在更新后的预览中使用原先的期望做 `--recheck`。
+
 ## Locate and preview
 
 复核指定场景的立绘演出时，按[关键反应与叙事焦点](../webgal-staging/references/figure-and-composition.md#关键反应与叙事焦点)从保存场景标出触发句、涉及的角色、预期画面和回场点。对进入本次编辑范围的节拍出局部 diff；核对候选的 `scene_validate` 命令与素材引用，预览时按[反应与焦点切换](../webgal-staging/references/visual-validation.md#反应与焦点切换)抽查。

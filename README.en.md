@@ -100,6 +100,8 @@ npm run build
 
 After creating your local configuration, run `node dist/cli.js doctor --config ./webgal-mcp.local.json` to check directories and Terre even if MCP cannot start. A missing project directory puts the connection in read-only mode. Fix the configuration and reconnect.
 
+Check dialogue and speaker names in local Chrome and capture screenshots with [WebGAL Tester](docs/tool-reference.md#本机播放验收).
+
 For full configuration formats, client setup guides, Live2D import rules, and troubleshooting (documentation is in Simplified Chinese):
 
 - [Tool Reference & Manual Setup (Codex, Controlled Writes, Live2D)](docs/tool-reference.md)

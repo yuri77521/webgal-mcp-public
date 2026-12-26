@@ -6,6 +6,11 @@ import { AppError, publicError } from './errors.js';
 
 async function main() {
   const args = process.argv.slice(2);
+  if (args[0] === 'playtest') {
+    const { playtest } = await import('./playtest/cli.js');
+    await playtest(args.slice(1));
+    return;
+  }
   if (args[0] === 'doctor') {
     const { doctor } = await import('./doctor.js');
     await doctor(args.slice(1));

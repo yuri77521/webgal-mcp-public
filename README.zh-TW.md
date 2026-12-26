@@ -100,6 +100,8 @@ npm run build
 
 建立本機設定後，執行 `node dist/cli.js doctor --config ./webgal-mcp.local.json`。即使 MCP 無法啟動，也能檢查目錄和 Terre 連線。工程目錄缺失時連線會降為唯讀，修復後請重新啟動。
 
+用本機 Chrome 自動翻頁、核對對白與姓名並儲存截圖，詳見 [WebGAL Tester](docs/tool-reference.md#本机播放验收)。
+
 詳細的設定格式、各用戶端接入方法、Live2D 匯入說明和常見報錯排查，請查閱對應文件（文件內文為簡體中文）：
 
 - [工具參考與手動安裝（含 Codex 接入、受控寫入、Live2D）](docs/tool-reference.md)
