@@ -14,7 +14,7 @@ import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { AppError } from '../errors.js';
 import { resolveSafe, validateRelativePath } from '../filesystem.js';
-import { LARGE_ASSET_LIMITS, WRITE_LIMITS } from './types.js';
+import { ASSET_BATCH_LIMITS, LARGE_ASSET_LIMITS, WRITE_LIMITS, type WriteAction } from './types.js';
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -30,6 +30,7 @@ const ASSET_DIRECTORIES = new Set([
 interface WritePolicy {
   create: boolean;
   replace: boolean;
+  delete: boolean;
 }
 
 interface TargetContext {
@@ -114,22 +115,43 @@ function policyFor(relative: string): WritePolicy {
   }
 
   if (validated === 'game/config.txt') {
-    return { create: false, replace: true };
+    return { create: false, replace: true, delete: false };
   }
   if (validated.startsWith('game/scene/')
     && validated.endsWith('.txt')
     && validated.length > 'game/scene/.txt'.length) {
-    return { create: true, replace: true };
+    return { create: true, replace: true, delete: false };
   }
 
   const assetMatch = /^game\/([^/]+)\/(.+)$/.exec(validated);
   if (assetMatch
     && ASSET_DIRECTORIES.has(assetMatch[1] as string)
     && (assetMatch[2] as string) !== '') {
-    return { create: true, replace: false };
+    return { create: true, replace: true, delete: true };
   }
 
   fail('PATH_INVALID', 'The path is outside the supported WebGAL write targets.');
+}
+
+export function isAssetTargetPath(relative: string): boolean {
+  if (typeof relative !== 'string' || relative === '') {
+    return false;
+  }
+  let validated: string;
+  try {
+    validated = validateRelativePath(relative);
+  } catch {
+    return false;
+  }
+  if (validated.split('/').some((segment) => segment.startsWith('.'))) {
+    return false;
+  }
+  const assetMatch = /^game\/([^/]+)\/(.+)$/.exec(validated);
+  return Boolean(
+    assetMatch
+    && ASSET_DIRECTORIES.has(assetMatch[1] as string)
+    && (assetMatch[2] as string) !== ''
+  );
 }
 
 function normalizeBatchId(batchId: string): string {
@@ -140,10 +162,10 @@ function normalizeBatchId(batchId: string): string {
 }
 
 function normalizeIndex(index: number): number {
-  if (!Number.isSafeInteger(index) || index < 0 || index >= WRITE_LIMITS.maxFiles) {
+  if (!Number.isSafeInteger(index) || index < 0 || index >= ASSET_BATCH_LIMITS.maxFiles) {
     fail(
       'INVALID_ARGUMENT',
-      `The operation index must be an integer from 0 to ${WRITE_LIMITS.maxFiles - 1}.`
+      `The operation index must be an integer from 0 to ${ASSET_BATCH_LIMITS.maxFiles - 1}.`
     );
   }
   return index;
@@ -735,17 +757,22 @@ export function assertReferenceableTarget(relative: string): string {
   return relative;
 }
 
-export function assertWritePath(relative: string, creating: boolean): string {
-  if (typeof creating !== 'boolean') {
-    fail('INVALID_ARGUMENT', 'The creating flag must be a boolean.');
+export function assertWritePath(relative: string, modeOrCreating: boolean | WriteAction): string {
+  const mode: WriteAction = typeof modeOrCreating === 'boolean'
+    ? (modeOrCreating ? 'create' : 'replace')
+    : modeOrCreating;
+  if (mode !== 'create' && mode !== 'replace' && mode !== 'delete') {
+    fail('INVALID_ARGUMENT', 'The write mode must be create, replace, delete, or a boolean.');
   }
   const validated = policyFor(relative);
-  if (creating ? !validated.create : !validated.replace) {
+  if (!validated[mode]) {
     fail(
       'PATH_INVALID',
-      creating
+      mode === 'create'
         ? 'This WebGAL target cannot be created.'
-        : 'This WebGAL target cannot be replaced.'
+        : mode === 'replace'
+          ? 'This WebGAL target cannot be replaced.'
+          : 'This WebGAL target cannot be deleted.'
     );
   }
   return relative;
@@ -1011,6 +1038,62 @@ export async function snapshotTarget(
   return snapshot === null
     ? { revision: null, bytes: null }
     : { revision: snapshot.revision, bytes: snapshot.bytes };
+}
+
+export async function targetRevisionAndIdentity(
+  root: string,
+  relative: string,
+  maxBytes: number = LARGE_ASSET_LIMITS.maxFileBytes,
+  options?: { allowHardlink?: boolean }
+): Promise<{ revision: string; bytes: number; identity: BigIntStats } | null> {
+  const allowHardlink = options?.allowHardlink === true;
+  const context = await resolveTargetContext(root, relative);
+  let targetStat: BigIntStats;
+  try {
+    targetStat = await lstat(context.target, { bigint: true });
+  } catch (error) {
+    if (isNodeError(error, ['ENOENT'])) {
+      await assertContextUnchanged(context);
+      return null;
+    }
+    mapPathInspectionError(error);
+  }
+  if (targetStat.isSymbolicLink()) {
+    fail('PATH_INVALID', 'Symbolic links are not allowed in write paths.');
+  }
+  if (!targetStat.isFile()) {
+    fail('FILE_NOT_REGULAR', 'The requested target is not a regular file.');
+  }
+  if (!allowHardlink && targetStat.nlink !== 1n) {
+    fail('PATH_INVALID', 'Hardlinked targets are not allowed.');
+  }
+  const snapshot = await hashRegularFile(
+    context.canonicalRoot,
+    context.target,
+    maxBytes,
+    'FILE_NOT_FOUND'
+  );
+  const afterStat = await lstat(context.target, { bigint: true }).catch((error: unknown) => {
+    if (isNodeError(error, ['ENOENT', 'ENOTDIR'])) {
+      return fail('FILE_CHANGED', 'The target changed while it was being inspected.');
+    }
+    return mapPathInspectionError(error);
+  });
+  if (afterStat.isSymbolicLink()
+    || !afterStat.isFile()
+    || !sameFileIdentity(targetStat, afterStat)
+    || !snapshotMatches(targetStat, afterStat)) {
+    fail('FILE_CHANGED', 'The target changed while it was being inspected.');
+  }
+  if (!allowHardlink && afterStat.nlink !== 1n) {
+    fail('PATH_INVALID', 'Hardlinked targets are not allowed.');
+  }
+  await assertContextUnchanged(context);
+  return {
+    revision: snapshot.revision,
+    bytes: snapshot.bytes,
+    identity: afterStat
+  };
 }
 
 export async function streamedTargetRevision(
@@ -1320,6 +1403,369 @@ export async function publishStreamedAsset(
       fail('OUTCOME_UNKNOWN', 'The target may have been published, but final verification failed.');
     }
     rethrowStreamedIoError(error);
+  }
+}
+
+export async function publishStreamedReplace(
+  root: string,
+  relative: string,
+  expectedRevision: string,
+  expected: { bytes: number; revision: string },
+  stream: (write: (chunk: Buffer) => Promise<void>) => Promise<void>,
+  batchId: string,
+  index: number,
+  authorize?: () => void
+): Promise<void> {
+  const validated = assertWritePath(relative, 'replace');
+  if (!supportsOrdinaryAssetStreaming(validated)) {
+    fail('PATH_INVALID', 'The target is outside the supported streamed asset paths.');
+  }
+  if (typeof expectedRevision !== 'string' || !REVISION_PATTERN.test(expectedRevision)) {
+    fail('INVALID_ARGUMENT', 'The expected revision must be a SHA-256 hash.');
+  }
+  const normalizedExpectedRevision = expectedRevision.toLowerCase();
+  const normalizedExpected = normalizeStreamedExpectation(expected);
+  const normalizedBatchId = normalizeBatchId(batchId);
+  const normalizedIndex = normalizeIndex(index);
+  if (typeof stream !== 'function') {
+    fail('INVALID_ARGUMENT', 'The streamed asset producer must be a function.');
+  }
+  if (authorize !== undefined && typeof authorize !== 'function') {
+    fail('INVALID_ARGUMENT', 'The authorization callback must be a function.');
+  }
+
+  const context = await resolveTargetContext(root, validated);
+  const initialStat = await lstat(context.target, { bigint: true }).catch((error: unknown) => {
+    if (isNodeError(error, ['ENOENT'])) {
+      return fail('REVISION_CONFLICT', 'The replacement target no longer exists.');
+    }
+    return mapPathInspectionError(error);
+  });
+  if (initialStat.isSymbolicLink()) {
+    fail('PATH_INVALID', 'Symbolic links are not allowed in write paths.');
+  }
+  if (!initialStat.isFile()) {
+    fail('FILE_NOT_REGULAR', 'The requested target is not a regular file.');
+  }
+  if (initialStat.nlink !== 1n) {
+    fail('PATH_INVALID', 'Hardlinked targets are not allowed.');
+  }
+  const initialSnapshot = await hashRegularFile(
+    context.canonicalRoot,
+    context.target,
+    LARGE_ASSET_LIMITS.maxFileBytes,
+    'FILE_NOT_FOUND'
+  );
+  if (initialSnapshot.revision !== normalizedExpectedRevision) {
+    fail('REVISION_CONFLICT', 'The target revision no longer matches the expected revision.');
+  }
+  const targetBeforeIdentity = await lstat(context.target, { bigint: true }).catch((error: unknown) => {
+    if (isNodeError(error, ['ENOENT'])) {
+      return fail('REVISION_CONFLICT', 'The replacement target no longer exists.');
+    }
+    return mapPathInspectionError(error);
+  });
+  if (targetBeforeIdentity.isSymbolicLink()
+    || !targetBeforeIdentity.isFile()
+    || !sameFileIdentity(initialStat, targetBeforeIdentity)
+    || !snapshotMatches(initialStat, targetBeforeIdentity)) {
+    fail('FILE_CHANGED', 'The target changed before replacement started.');
+  }
+  if (targetBeforeIdentity.nlink !== 1n) {
+    fail('PATH_INVALID', 'Hardlinked targets are not allowed.');
+  }
+
+  const temporaryPath = stagingPath(
+    context,
+    validated,
+    normalizedBatchId,
+    normalizedIndex
+  );
+
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  let temporaryIdentity: BigIntStats | undefined;
+  let stagingCreated = false;
+  let published = false;
+  let streamedBytes = 0;
+  let writeChain = Promise.resolve();
+  let writeFailed = false;
+  let writeError: unknown;
+
+  const queueWrite = (chunk: Buffer): Promise<void> => {
+    const operation = writeChain.then(async () => {
+      if (!Buffer.isBuffer(chunk)) {
+        fail('INVALID_ARGUMENT', 'Streamed asset chunks must be Buffers.');
+      }
+      if (chunk.byteLength > streamChunkBytes()) {
+        fail('INVALID_ARGUMENT', 'A streamed asset chunk exceeds the configured chunk limit.');
+      }
+      if (streamedBytes + chunk.byteLength > normalizedExpected.bytes) {
+        fail('FILE_TOO_LARGE', 'The streamed asset produced more bytes than expected.');
+      }
+      if (!handle) {
+        fail('WRITE_FAILED', 'The staging file is no longer available.');
+      }
+      await writeAll(handle, chunk, streamedBytes);
+      streamedBytes += chunk.byteLength;
+    });
+    writeChain = operation.catch((error: unknown) => {
+      if (!writeFailed) {
+        writeFailed = true;
+        writeError = error;
+      }
+    });
+    return operation;
+  };
+
+  try {
+    await assertContextUnchanged(context);
+    try {
+      handle = await open(temporaryPath, 'wx', 0o600);
+      stagingCreated = true;
+    } catch (error) {
+      if (isNodeError(error, ['EEXIST'])) {
+        fail('STAGING_EXISTS', 'The deterministic staging file already exists.');
+      }
+      rethrowStreamedIoError(error);
+    }
+
+    const before = await handle.stat({ bigint: true });
+    temporaryIdentity = before;
+    if (!before.isFile() || before.size !== 0n) {
+      fail('WRITE_FAILED', 'The staging target is not a new regular file.');
+    }
+
+    try {
+      await stream(queueWrite);
+    } finally {
+      await writeChain;
+    }
+    if (writeFailed) {
+      throw writeError;
+    }
+    if (streamedBytes !== normalizedExpected.bytes) {
+      fail('WRITE_FAILED', 'The streamed asset did not produce the expected number of bytes.');
+    }
+
+    await handle.sync();
+    const after = await handle.stat({ bigint: true });
+    if (!sameFileIdentity(before, after)
+      || after.size !== BigInt(normalizedExpected.bytes)) {
+      fail('WRITE_FAILED', 'The staging file failed write-back verification.');
+    }
+    await handle.close();
+    handle = undefined;
+    await syncDirectory(context.parent);
+
+    const staged = await hashRegularFile(
+      context.canonicalRoot,
+      temporaryPath,
+      normalizedExpected.bytes,
+      'FILE_CHANGED'
+    );
+    const stagedStat = await lstat(temporaryPath, { bigint: true });
+    if (!sameFileIdentity(stagedStat, temporaryIdentity)
+      || staged.bytes !== normalizedExpected.bytes
+      || staged.revision !== normalizedExpected.revision) {
+      fail('WRITE_FAILED', 'The streamed staging file did not match its expected content.');
+    }
+
+    await assertContextUnchanged(context);
+    const currentStat = await lstat(context.target, { bigint: true }).catch((error: unknown) => {
+      if (isNodeError(error, ['ENOENT'])) {
+        return fail('REVISION_CONFLICT', 'The replacement target disappeared before publication.');
+      }
+      return mapPathInspectionError(error);
+    });
+    if (currentStat.isSymbolicLink()) {
+      fail('PATH_INVALID', 'Symbolic links are not allowed in write paths.');
+    }
+    if (!currentStat.isFile()) {
+      fail('FILE_NOT_REGULAR', 'The requested target is not a regular file.');
+    }
+    if (currentStat.nlink !== 1n) {
+      fail('PATH_INVALID', 'Hardlinked targets are not allowed.');
+    }
+    if (!sameFileIdentity(currentStat, targetBeforeIdentity)) {
+      fail('REVISION_CONFLICT', 'The target was replaced before publication.');
+    }
+    const currentSnapshot = await hashRegularFile(
+      context.canonicalRoot,
+      context.target,
+      LARGE_ASSET_LIMITS.maxFileBytes,
+      'FILE_CHANGED'
+    );
+    if (currentSnapshot.revision !== normalizedExpectedRevision) {
+      fail('REVISION_CONFLICT', 'The target revision changed before publication.');
+    }
+    await assertContextUnchanged(context);
+
+    authorize?.();
+    try {
+      await rename(temporaryPath, context.target);
+    } catch (error) {
+      if (isNodeError(error, ['EEXIST'])) {
+        fail('REVISION_CONFLICT', 'The target conflicted during replacement.');
+      }
+      if (process.platform === 'win32' && isNodeError(error, ['EPERM', 'EBUSY', 'EACCES'])) {
+        fail('FILE_BUSY', 'The target file is in use and could not be replaced.');
+      }
+      rethrowStreamedIoError(error);
+    }
+    published = true;
+    await syncDirectory(context.parent);
+    await assertContextUnchanged(context);
+
+    const finalStat = await lstat(context.target, { bigint: true });
+    if (finalStat.isSymbolicLink()
+      || !finalStat.isFile()
+      || !sameFileIdentity(finalStat, temporaryIdentity)) {
+      fail('OUTCOME_UNKNOWN', 'The published target does not have the expected identity.');
+    }
+    const finalSnapshot = await hashRegularFile(
+      context.canonicalRoot,
+      context.target,
+      normalizedExpected.bytes,
+      'FILE_CHANGED'
+    );
+    if (finalSnapshot.bytes !== normalizedExpected.bytes
+      || finalSnapshot.revision !== normalizedExpected.revision) {
+      fail('OUTCOME_UNKNOWN', 'The published target failed streamed write-back verification.');
+    }
+    await assertContextUnchanged(context);
+  } catch (error) {
+    await handle?.close().catch(() => undefined);
+
+    let cleanup: CleanupResult | 'identity-unknown' | undefined;
+    if (temporaryIdentity && !published) {
+      cleanup = await removeOwnedFile(temporaryPath, temporaryIdentity);
+    } else if (stagingCreated && !published) {
+      cleanup = await lstat(temporaryPath, { bigint: true }).then(
+        () => 'identity-unknown' as const,
+        (inspectionError: unknown) => isNodeError(inspectionError, ['ENOENT', 'ENOTDIR'])
+          ? 'missing'
+          : 'identity-unknown'
+      );
+    }
+
+    if (cleanup === 'not-owned' || cleanup === 'identity-unknown') {
+      fail('OUTCOME_UNKNOWN', 'The staging file may remain and its ownership could not be confirmed.');
+    }
+    if (published) {
+      if (error instanceof AppError && error.code === 'OUTCOME_UNKNOWN') {
+        throw error;
+      }
+      fail('OUTCOME_UNKNOWN', 'The target may have been replaced, but final verification failed.');
+    }
+    rethrowStreamedIoError(error);
+  }
+}
+
+export async function deleteTarget(
+  root: string,
+  relative: string,
+  expectedRevision: string,
+  expectedIdentity?: BigIntStats,
+  authorize?: () => void
+): Promise<void> {
+  const validated = assertWritePath(relative, 'delete');
+  if (typeof expectedRevision !== 'string' || !REVISION_PATTERN.test(expectedRevision)) {
+    fail('INVALID_ARGUMENT', 'The expected revision must be a SHA-256 hash.');
+  }
+  const normalizedExpectedRevision = expectedRevision.toLowerCase();
+  if (authorize !== undefined && typeof authorize !== 'function') {
+    fail('INVALID_ARGUMENT', 'The authorization callback must be a function.');
+  }
+
+  const context = await resolveTargetContext(root, validated);
+  const before = await lstat(context.target, { bigint: true }).catch((error: unknown) => {
+    if (isNodeError(error, ['ENOENT'])) {
+      return fail('FILE_NOT_FOUND', 'The delete target was not found.');
+    }
+    return mapPathInspectionError(error);
+  });
+  if (before.isSymbolicLink()) {
+    fail('PATH_INVALID', 'Symbolic links are not allowed in write paths.');
+  }
+  if (!before.isFile()) {
+    fail('FILE_NOT_REGULAR', 'The requested target is not a regular file.');
+  }
+  if (before.nlink !== 1n) {
+    fail('PATH_INVALID', 'Hardlinked targets are not allowed.');
+  }
+  if (expectedIdentity && !sameFileIdentity(before, expectedIdentity)) {
+    fail('FILE_CHANGED', 'The target identity changed before deletion.');
+  }
+
+  const snapshot = await hashRegularFile(
+    context.canonicalRoot,
+    context.target,
+    LARGE_ASSET_LIMITS.maxFileBytes,
+    'FILE_NOT_FOUND'
+  );
+  if (snapshot.revision !== normalizedExpectedRevision) {
+    fail('REVISION_CONFLICT', 'The target revision no longer matches the expected revision.');
+  }
+
+  await assertContextUnchanged(context);
+
+  const recheckSnapshot = await hashRegularFile(
+    context.canonicalRoot,
+    context.target,
+    LARGE_ASSET_LIMITS.maxFileBytes,
+    'FILE_CHANGED'
+  );
+  if (recheckSnapshot.revision !== normalizedExpectedRevision) {
+    fail('REVISION_CONFLICT', 'The target revision changed before deletion.');
+  }
+
+  const current = await lstat(context.target, { bigint: true }).catch((error: unknown) => {
+    if (isNodeError(error, ['ENOENT'])) {
+      return fail('FILE_CHANGED', 'The target disappeared before deletion.');
+    }
+    return mapPathInspectionError(error);
+  });
+  if (current.isSymbolicLink()) {
+    fail('PATH_INVALID', 'Symbolic links are not allowed in write paths.');
+  }
+  if (!current.isFile()) {
+    fail('FILE_NOT_REGULAR', 'The requested target is not a regular file.');
+  }
+  if (current.nlink !== 1n) {
+    fail('PATH_INVALID', 'Hardlinked targets are not allowed.');
+  }
+  if (!sameFileIdentity(before, current) || !snapshotMatches(before, current)) {
+    fail('FILE_CHANGED', 'The target changed before deletion.');
+  }
+
+  await assertContextUnchanged(context);
+  authorize?.();
+  try {
+    await unlink(context.target);
+  } catch (error) {
+    if (isNodeError(error, ['ENOENT'])) {
+      fail('FILE_NOT_FOUND', 'The delete target was already removed.');
+    }
+    if (process.platform === 'win32' && isNodeError(error, ['EPERM', 'EBUSY', 'EACCES'])) {
+      fail('FILE_BUSY', 'The target file is in use and could not be deleted.');
+    }
+    fail('WRITE_FAILED', 'The target could not be deleted.');
+  }
+
+  await syncDirectory(context.parent);
+  await assertContextUnchanged(context);
+
+  try {
+    await lstat(context.target, { bigint: true });
+    fail('OUTCOME_UNKNOWN', 'The target still exists after deletion.');
+  } catch (error) {
+    if (isNodeError(error, ['ENOENT'])) {
+      return;
+    }
+    if (error instanceof AppError) {
+      throw error;
+    }
+    fail('OUTCOME_UNKNOWN', 'The target deletion could not be verified.');
   }
 }
 

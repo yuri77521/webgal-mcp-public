@@ -2,7 +2,7 @@ import type { CallToolResult, McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { WRITE_LIMITS } from '../changes/types.js';
 import { LIMITS, type AppConfig } from '../types.js';
-import { operation, type WriteToolOptions } from '../write-tools.js';
+import { firstBuildOperation, type WriteToolOptions } from '../write-tools.js';
 import { FirstBuildService } from './service.js';
 
 const relative = () => z.string().min(1).max(1024);
@@ -64,7 +64,7 @@ export function registerFirstBuildTools(
       runId: uuid(),
       storyRevision: revision(),
       idempotencyKey: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-      operations: z.array(operation).min(1).max(WRITE_LIMITS.maxFiles),
+      operations: z.array(firstBuildOperation).min(1).max(WRITE_LIMITS.maxFiles),
     }).strict(), annotations: { ...write, idempotentHint: true }
   }, args => result(() => service.apply(args.runId, args.storyRevision, args.idempotencyKey, args.operations)));
 

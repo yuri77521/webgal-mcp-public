@@ -10,13 +10,13 @@ import {
   stat,
   unlink
 } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import { TextDecoder } from 'node:util';
 import { AppError } from '../errors.js';
 import { validateRelativePath } from '../filesystem.js';
 import type { AppConfig } from '../types.js';
-import { WRITE_LIMITS } from './types.js';
+import { ASSET_BATCH_LIMITS, LARGE_ASSET_LIMITS, WRITE_LIMITS } from './types.js';
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -28,6 +28,7 @@ const JOURNAL_JSON_PATTERN =
   /^batches\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/journal\.json$/i;
 const BACKUP_PATTERN =
   /^batches\/([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\/backups\/(0|[1-9][0-9]*)\.bin$/i;
+const REVISION_PATTERN = /^[0-9a-f]{64}$/i;
 const MAX_BATCH_DIRECTORIES = 1024;
 
 interface ConfiguredRoot {
@@ -135,7 +136,7 @@ function assertBackupRelative(relative: string): { relative: string; index: numb
     fail('INVALID_ARGUMENT', 'The backup path is invalid.');
   }
   const index = Number(match[2]);
-  if (!Number.isSafeInteger(index) || index >= WRITE_LIMITS.maxFiles) {
+  if (!Number.isSafeInteger(index) || index >= ASSET_BATCH_LIMITS.maxFiles) {
     fail('INVALID_ARGUMENT', 'The backup index is invalid.');
   }
   return { relative: validated, index };
@@ -383,7 +384,7 @@ export class StateStore {
     if (typeof batchId !== 'string' || !UUID_PATTERN.test(batchId)) {
       fail('INVALID_ARGUMENT', 'The backup batch identifier is invalid.');
     }
-    if (!Number.isSafeInteger(index) || index < 0 || index >= WRITE_LIMITS.maxFiles) {
+    if (!Number.isSafeInteger(index) || index < 0 || index >= ASSET_BATCH_LIMITS.maxFiles) {
       fail('INVALID_ARGUMENT', 'The backup index is invalid.');
     }
     if (!(bytes instanceof Uint8Array)) {
@@ -410,6 +411,342 @@ export class StateStore {
     assertBackupRelative(relative);
     const target = await this.resolveRelative(relative);
     return this.readBoundedFile(target, WRITE_LIMITS.maxFileBytes);
+  }
+
+  async writeBackupStream(
+    batchId: string,
+    index: number,
+    maxBytes: number,
+    expectedRevision: string,
+    sourcePath: string
+  ): Promise<{ relative: string; bytes: number }> {
+    if (typeof batchId !== 'string' || !UUID_PATTERN.test(batchId)) {
+      fail('INVALID_ARGUMENT', 'The backup batch identifier is invalid.');
+    }
+    if (!Number.isSafeInteger(index) || index < 0 || index >= ASSET_BATCH_LIMITS.maxFiles) {
+      fail('INVALID_ARGUMENT', 'The backup index is invalid.');
+    }
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > LARGE_ASSET_LIMITS.maxFileBytes) {
+      fail('INVALID_ARGUMENT', 'The backup byte limit is invalid.');
+    }
+    if (typeof expectedRevision !== 'string' || !REVISION_PATTERN.test(expectedRevision)) {
+      fail('INVALID_ARGUMENT', 'The expected backup revision must be a SHA-256 hash.');
+    }
+    if (typeof sourcePath !== 'string' || sourcePath === '' || sourcePath.includes('\0')) {
+      fail('INVALID_ARGUMENT', 'The backup source path is invalid.');
+    }
+    const normalizedExpected = expectedRevision.toLowerCase();
+    const normalizedBatchId = batchId.toLowerCase();
+    const relative = `batches/${normalizedBatchId}/backups/${index}.bin`;
+
+    let srcHandle: Awaited<ReturnType<typeof open>> | undefined;
+    let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
+    let createdIdentity: BigIntStats | undefined;
+    let target: string | undefined;
+    try {
+      const pathBefore = await lstat(sourcePath, { bigint: true }).catch((error: unknown) => {
+        if (isNodeError(error, ['ENOENT'])) {
+          return fail('FILE_NOT_FOUND', 'The backup source file was not found.');
+        }
+        return fail('BACKUP_FAILED', 'The backup source file could not be inspected.');
+      });
+      if (pathBefore.isSymbolicLink()) {
+        fail('PATH_INVALID', 'Symbolic links are not allowed as backup sources.');
+      }
+      if (!pathBefore.isFile()) {
+        fail('FILE_NOT_REGULAR', 'The backup source is not a regular file.');
+      }
+      if (pathBefore.nlink !== 1n) {
+        fail('PATH_INVALID', 'Hardlinked backup sources are not allowed.');
+      }
+      if (pathBefore.size > BigInt(maxBytes)) {
+        fail('FILE_TOO_LARGE', 'The backup source exceeds the configured size limit.');
+      }
+
+      srcHandle = await open(sourcePath, 'r');
+      const before = await srcHandle.stat({ bigint: true });
+      if (!before.isFile() || !snapshotMatches(pathBefore, before)) {
+        fail('FILE_CHANGED', 'The backup source changed while it was being opened.');
+      }
+      if (before.nlink !== 1n) {
+        fail('PATH_INVALID', 'Hardlinked backup sources are not allowed.');
+      }
+      if (before.size > BigInt(maxBytes)) {
+        fail('FILE_TOO_LARGE', 'The backup source exceeds the configured size limit.');
+      }
+      const canonicalSource = await realpath(sourcePath);
+      if (!samePath(canonicalSource, sourcePath)) {
+        fail('PATH_INVALID', 'The backup source path is not canonical.');
+      }
+
+      await this.ensureDirectory(`batches/${normalizedBatchId}/backups`);
+      target = await this.resolveRelative(relative);
+      await this.assertRoot();
+
+      dstHandle = await open(target, 'wx', 0o600);
+      createdIdentity = await dstHandle.stat({ bigint: true });
+
+      const digest = createHash('sha256');
+      const chunk = Buffer.allocUnsafe(LARGE_ASSET_LIMITS.chunkBytes);
+      let totalBytes = 0;
+      while (true) {
+        const readResult = await srcHandle.read(chunk, 0, chunk.byteLength, null);
+        if (readResult.bytesRead === 0) {
+          break;
+        }
+        totalBytes += readResult.bytesRead;
+        if (totalBytes > maxBytes) {
+          fail('FILE_TOO_LARGE', 'The backup source exceeds the configured size limit.');
+        }
+        const slice = chunk.subarray(0, readResult.bytesRead);
+        digest.update(slice);
+        let offset = 0;
+        while (offset < slice.byteLength) {
+          const writeResult = await dstHandle.write(slice, offset, slice.byteLength - offset, totalBytes - slice.byteLength + offset);
+          if (writeResult.bytesWritten === 0) {
+            fail('BACKUP_FAILED', 'The backup file could not be written.');
+          }
+          offset += writeResult.bytesWritten;
+        }
+      }
+
+      const srcAfter = await srcHandle.stat({ bigint: true });
+      const pathAfter = await lstat(sourcePath, { bigint: true }).catch(() => fail('FILE_CHANGED', 'The backup source changed during backup.'));
+      if (pathAfter.isSymbolicLink() || !pathAfter.isFile() || pathAfter.nlink !== 1n || !snapshotMatches(before, srcAfter) || !snapshotMatches(before, pathAfter) || BigInt(totalBytes) !== srcAfter.size) {
+        fail('FILE_CHANGED', 'The backup source changed while it was being backed up.');
+      }
+      await srcHandle.close();
+      srcHandle = undefined;
+
+      if (digest.digest('hex') !== normalizedExpected) {
+        fail('REVISION_CONFLICT', 'The backup source content did not match the expected revision.');
+      }
+
+      await dstHandle.sync();
+      const dstAfter = await dstHandle.stat({ bigint: true });
+      if (!dstAfter.isFile() || !sameFileIdentity(createdIdentity, dstAfter) || dstAfter.size !== BigInt(totalBytes)) {
+        fail('BACKUP_FAILED', 'The backup file failed write-back verification.');
+      }
+      await dstHandle.close();
+      dstHandle = undefined;
+
+      await syncDirectory(path.dirname(target));
+      await this.assertRoot();
+      const verified = await this.verifyBackupStream(relative, normalizedExpected, maxBytes);
+      if (!verified.ok || verified.bytes !== totalBytes) {
+        fail('BACKUP_FAILED', 'The backup file failed streaming verification.');
+      }
+      return { relative, bytes: totalBytes };
+    } catch (error) {
+      await srcHandle?.close().catch(() => undefined);
+      await dstHandle?.close().catch(() => undefined);
+      if (target && createdIdentity) {
+        await this.removeCreatedFile(target, createdIdentity);
+      }
+      if (error instanceof AppError) {
+        throw error;
+      }
+      if (isNodeError(error, ['EEXIST'])) {
+        fail('TARGET_EXISTS', 'The backup target already exists.');
+      }
+      if (isNodeError(error, ['ENOSPC', 'EDQUOT'])) {
+        fail('STORAGE_FULL', 'The backup could not be written because storage is full.');
+      }
+      fail('BACKUP_FAILED', 'The backup file could not be streamed.');
+    }
+  }
+
+  async verifyBackupStream(
+    relative: string,
+    expectedRevision: string,
+    maxBytes: number = LARGE_ASSET_LIMITS.maxFileBytes
+  ): Promise<{ ok: boolean; bytes?: number }> {
+    assertBackupRelative(relative);
+    if (typeof expectedRevision !== 'string' || !REVISION_PATTERN.test(expectedRevision)) {
+      return { ok: false };
+    }
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > LARGE_ASSET_LIMITS.maxFileBytes) {
+      return { ok: false };
+    }
+    const normalizedExpected = expectedRevision.toLowerCase();
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      const target = await this.resolveRelative(relative);
+      const pathBefore = await lstat(target, { bigint: true });
+      if (pathBefore.isSymbolicLink() || !pathBefore.isFile() || pathBefore.size > BigInt(maxBytes)) {
+        return { ok: false };
+      }
+      handle = await open(target, 'r');
+      const before = await handle.stat({ bigint: true });
+      if (!before.isFile() || !snapshotMatches(pathBefore, before) || before.size > BigInt(maxBytes)) {
+        return { ok: false };
+      }
+      const canonical = await realpath(target);
+      if (!samePath(canonical, target) || !isWithinRoot(this.root, canonical)) {
+        return { ok: false };
+      }
+
+      const digest = createHash('sha256');
+      const chunk = Buffer.allocUnsafe(LARGE_ASSET_LIMITS.chunkBytes);
+      let totalBytes = 0;
+      while (true) {
+        const result = await handle.read(chunk, 0, chunk.byteLength, null);
+        if (result.bytesRead === 0) {
+          break;
+        }
+        totalBytes += result.bytesRead;
+        if (totalBytes > maxBytes) {
+          return { ok: false };
+        }
+        digest.update(chunk.subarray(0, result.bytesRead));
+      }
+
+      const after = await handle.stat({ bigint: true });
+      const pathAfter = await lstat(target, { bigint: true });
+      if (pathAfter.isSymbolicLink() || !pathAfter.isFile() || !snapshotMatches(before, after) || !snapshotMatches(before, pathAfter) || BigInt(totalBytes) !== after.size) {
+        return { ok: false };
+      }
+      await this.assertRoot();
+      return { ok: digest.digest('hex') === normalizedExpected, bytes: totalBytes };
+    } catch {
+      return { ok: false };
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
+  async streamBackupChunks(
+    relative: string,
+    expectedRevision: string,
+    expectedBytes: number,
+    write: (chunk: Buffer) => Promise<void>
+  ): Promise<void> {
+    assertBackupRelative(relative);
+    if (typeof expectedRevision !== 'string' || !REVISION_PATTERN.test(expectedRevision)) {
+      fail('INVALID_ARGUMENT', 'The expected backup revision must be a SHA-256 hash.');
+    }
+    if (!Number.isSafeInteger(expectedBytes) || expectedBytes < 0 || expectedBytes > LARGE_ASSET_LIMITS.maxFileBytes) {
+      fail('INVALID_ARGUMENT', 'The expected backup byte count is invalid.');
+    }
+    if (typeof write !== 'function') {
+      fail('INVALID_ARGUMENT', 'The stream consumer must be a function.');
+    }
+    const normalizedExpected = expectedRevision.toLowerCase();
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      const target = await this.resolveRelative(relative);
+      const pathBefore = await lstat(target, { bigint: true });
+      if (pathBefore.isSymbolicLink()) {
+        fail('PATH_INVALID', 'Symbolic links are not allowed in backup paths.');
+      }
+      if (!pathBefore.isFile()) {
+        fail('FILE_NOT_REGULAR', 'The backup target is not a regular file.');
+      }
+      if (pathBefore.size !== BigInt(expectedBytes)) {
+        fail('RECOVERY_CONFLICT', 'The backup size does not match its recorded byte count.');
+      }
+      handle = await open(target, 'r');
+      const before = await handle.stat({ bigint: true });
+      if (!before.isFile() || !snapshotMatches(pathBefore, before) || before.size !== BigInt(expectedBytes)) {
+        fail('FILE_CHANGED', 'The backup changed while it was being opened.');
+      }
+      const canonical = await realpath(target);
+      if (!samePath(canonical, target) || !isWithinRoot(this.root, canonical)) {
+        fail('PATH_OUTSIDE_PROJECT', 'The backup path is outside the authorized state root.');
+      }
+
+      const digest = createHash('sha256');
+      const chunk = Buffer.allocUnsafe(LARGE_ASSET_LIMITS.chunkBytes);
+      let totalBytes = 0;
+      while (true) {
+        const result = await handle.read(chunk, 0, chunk.byteLength, null);
+        if (result.bytesRead === 0) {
+          break;
+        }
+        totalBytes += result.bytesRead;
+        if (totalBytes > expectedBytes) {
+          fail('RECOVERY_CONFLICT', 'The backup exceeded its expected byte count.');
+        }
+        const slice = Buffer.from(chunk.subarray(0, result.bytesRead));
+        digest.update(slice);
+        await write(slice);
+      }
+
+      const after = await handle.stat({ bigint: true });
+      const pathAfter = await lstat(target, { bigint: true });
+      if (pathAfter.isSymbolicLink() || !pathAfter.isFile() || !snapshotMatches(before, after) || !snapshotMatches(before, pathAfter) || totalBytes !== expectedBytes) {
+        fail('FILE_CHANGED', 'The backup changed while it was being read.');
+      }
+      if (digest.digest('hex') !== normalizedExpected) {
+        fail('RECOVERY_CONFLICT', 'The backup hash no longer matches its original version.');
+      }
+      await this.assertRoot();
+    } catch (error) {
+      if (error instanceof AppError) {
+        throw error;
+      }
+      if (isNodeError(error, ['ENOENT', 'ENOTDIR'])) {
+        fail('FILE_NOT_FOUND', 'The requested backup file was not found.');
+      }
+      fail('STATE_READ_FAILED', 'The requested backup file could not be read.');
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
+  async streamBackupToFile(
+    relative: string,
+    expectedRevision: string,
+    expectedBytes: number,
+    destPath: string
+  ): Promise<void> {
+    if (typeof destPath !== 'string' || destPath === '' || destPath.includes('\0')) {
+      fail('INVALID_ARGUMENT', 'The destination path is invalid.');
+    }
+    let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
+    let createdIdentity: BigIntStats | undefined;
+    let written = 0;
+    try {
+      dstHandle = await open(destPath, 'wx', 0o600);
+      createdIdentity = await dstHandle.stat({ bigint: true });
+      await this.streamBackupChunks(relative, expectedRevision, expectedBytes, async (chunk) => {
+        if (!dstHandle) {
+          fail('WRITE_FAILED', 'The destination file is no longer available.');
+        }
+        let offset = 0;
+        while (offset < chunk.byteLength) {
+          const res = await dstHandle.write(chunk, offset, chunk.byteLength - offset, written + offset);
+          if (res.bytesWritten === 0) {
+            fail('WRITE_FAILED', 'The destination file could not be written.');
+          }
+          offset += res.bytesWritten;
+        }
+        written += chunk.byteLength;
+      });
+      await dstHandle.sync();
+      const after = await dstHandle.stat({ bigint: true });
+      if (!sameFileIdentity(createdIdentity, after) || after.size !== BigInt(expectedBytes)) {
+        fail('WRITE_FAILED', 'The streamed backup destination failed size verification.');
+      }
+      await dstHandle.close();
+      dstHandle = undefined;
+      await syncDirectory(path.dirname(destPath));
+    } catch (error) {
+      await dstHandle?.close().catch(() => undefined);
+      if (createdIdentity) {
+        await this.removeCreatedFile(destPath, createdIdentity);
+      }
+      if (error instanceof AppError) {
+        throw error;
+      }
+      if (isNodeError(error, ['EEXIST'])) {
+        fail('STAGING_EXISTS', 'The destination staging file already exists.');
+      }
+      if (isNodeError(error, ['ENOSPC', 'EDQUOT'])) {
+        fail('STORAGE_FULL', 'The backup could not be restored because storage is full.');
+      }
+      fail('WRITE_FAILED', 'The backup could not be streamed to the destination file.');
+    }
   }
 
   async listBatchIds(): Promise<string[]> {

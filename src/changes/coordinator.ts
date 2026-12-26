@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { BigIntStats } from 'node:fs';
 import { posix } from 'node:path';
 import { z } from 'zod';
 import { AppError } from '../errors.js';
@@ -9,14 +10,48 @@ import { SessionManager } from './sessions.js';
 import { canonicalProjectKey, ProjectLocks } from './locks.js';
 import { StateStore } from './store.js';
 import { copyAssetSource, describeAssetSource, readSource } from '../assets/source.js';
-import { validateRelativePath } from '../filesystem.js';
-import { assertCreateTargetAbsent, assertReferenceableTarget, assertWritePath, snapshotTarget, publishTarget, publishStreamedAsset, streamedTargetRevision, inspectStaging, inspectStreamedStaging, checkedModelDirectory, createModelDirectory, inspectModelDirectoryStaging, modelDirectoryIdentity, supportsOrdinaryAssetStreaming } from './targets.js';
-import { LARGE_ASSET_LIMITS, WRITE_LIMITS, type ChangeInput, type CoordinatorChange, type PlannedChange, type WritePlan, type BatchRecord, type ApplyResult, type FaultHook, type SourceRevision, type ModelBundle, type ModelDependencyRevision } from './types.js';
+import { resolveSafe, validateRelativePath } from '../filesystem.js';
+import {
+  assertCreateTargetAbsent,
+  assertReferenceableTarget,
+  assertWritePath,
+  checkedModelDirectory,
+  createModelDirectory,
+  deleteTarget,
+  inspectModelDirectoryStaging,
+  inspectStaging,
+  inspectStreamedStaging,
+  isAssetTargetPath,
+  modelDirectoryIdentity,
+  publishStreamedAsset,
+  publishStreamedReplace,
+  publishTarget,
+  snapshotTarget,
+  streamedTargetRevision,
+  supportsOrdinaryAssetStreaming,
+  targetRevisionAndIdentity,
+} from './targets.js';
+import {
+  ASSET_BATCH_LIMITS,
+  LARGE_ASSET_LIMITS,
+  WRITE_LIMITS,
+  type ApplyResult,
+  type BatchRecord,
+  type CoordinatorChange,
+  type FaultHook,
+  type ModelBundle,
+  type ModelDependencyRevision,
+  type PlannedChange,
+  type RestoreSelection,
+  type SourceRevision,
+  type WriteAction,
+  type WritePlan,
+} from './types.js';
 
 const hash = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
 const uuid = z.string().uuid();
 const revision = z.string().regex(/^[a-f0-9]{64}$/);
-const version = z.literal([1, 2, 3, 4]);
+const version = z.literal([1, 2, 3, 4, 5]);
 const operationPath = z.string().min(1).max(1024);
 const sourceRootPath = z.string().max(1024);
 const maxModelDirectories = 128;
@@ -54,43 +89,195 @@ const extendedModelBundleSchema = z.object({
 }).strict();
 const modelBundleSchema = z.union([extendedModelBundleSchema, legacyModelBundleSchema]);
 const modelDirectorySchema = z.object({ path: operationPath, phase: z.enum(['pending', 'intent', 'created']), identity: revision.optional() }).strict();
-const inlineOperation = z.object({ path: operationPath, expectedRevision: revision.nullable(), newRevision: revision, data: z.string().max(2 * WRITE_LIMITS.maxFileBytes) }).strict();
 const sourceSchema = z.object({ sourceId: z.string().min(1).max(64), path: z.string().min(1).max(1024), revision, rootKey: revision }).strict();
 const assetSize = z.number().int().min(0).max(LARGE_ASSET_LIMITS.maxFileBytes);
-const streamedOperation = z.object({ path: operationPath, expectedRevision: z.null(), newRevision: revision, source: sourceSchema.extend({ bytes: assetSize }) }).strict();
-const operationSchema = z.union([inlineOperation, streamedOperation]);
-const planSchema = z.object({ version, id: uuid, projectId: z.string(), projectKey: revision, ownerId: z.string(), sessionId: uuid, createdAt: z.number().finite(), expiresAt: z.number().finite(), operations: z.array(operationSchema).min(1).max(WRITE_LIMITS.maxFiles), digest: revision, restoresBatchId: uuid.optional(), sources: z.array(sourceSchema).min(1).max(WRITE_LIMITS.maxFiles).optional(), modelBundle: modelBundleSchema.optional() }).strict();
-const recordSchema = z.object({ path: z.string(), expectedRevision: revision.nullable(), newRevision: revision, backup: z.string().optional(), sourceBytes: assetSize.optional(), phase: z.enum(['pending', 'intent', 'applied']) }).strict();
-const batchSchema = z.object({ version, id: uuid, projectId: z.string(), projectKey: revision, ownerId: z.string(), planId: uuid, planDigest: revision, keyHash: revision, status: z.enum(['preparing', 'applying', 'complete', 'failed', 'partial', 'uncertain']), operations: z.array(recordSchema).min(1).max(WRITE_LIMITS.maxFiles), errorCode: z.string().optional(), createdAt: z.number().finite(), restoresBatchId: uuid.optional(), directories: z.array(modelDirectorySchema).max(maxModelDirectories).optional() }).strict();
+const backupSourceSchema = z.object({
+  batchId: uuid,
+  index: z.number().int().min(0).max(ASSET_BATCH_LIMITS.maxFiles - 1),
+  bytes: assetSize,
+  revision,
+}).strict();
+const actionSchema = z.enum(['create', 'replace', 'delete']);
+const inlineOperation = z.object({
+  path: operationPath,
+  action: z.enum(['create', 'replace']).optional(),
+  expectedRevision: revision.nullable(),
+  newRevision: revision,
+  data: z.string().max(2 * WRITE_LIMITS.maxFileBytes),
+}).strict();
+const streamedOperation = z.object({
+  path: operationPath,
+  action: z.enum(['create', 'replace']).optional(),
+  expectedRevision: revision.nullable(),
+  newRevision: revision,
+  source: sourceSchema.extend({ bytes: assetSize }),
+}).strict();
+const backupRestoreOperation = z.object({
+  path: operationPath,
+  action: z.enum(['create', 'replace']),
+  expectedRevision: revision.nullable(),
+  newRevision: revision,
+  backupSource: backupSourceSchema,
+}).strict();
+const deleteOperation = z.object({
+  path: operationPath,
+  action: z.literal('delete'),
+  expectedRevision: revision,
+  newRevision: z.null(),
+}).strict();
+const operationSchema = z.union([inlineOperation, streamedOperation, backupRestoreOperation, deleteOperation]);
+const planSchema = z.object({
+  version,
+  id: uuid,
+  projectId: z.string(),
+  projectKey: revision,
+  ownerId: z.string(),
+  sessionId: uuid,
+  createdAt: z.number().finite(),
+  expiresAt: z.number().finite(),
+  operations: z.array(operationSchema).min(1).max(ASSET_BATCH_LIMITS.maxFiles),
+  digest: revision,
+  restoresBatchId: uuid.optional(),
+  sources: z.array(sourceSchema).min(1).max(ASSET_BATCH_LIMITS.maxFiles).optional(),
+  modelBundle: modelBundleSchema.optional(),
+}).strict();
+const recordSchema = z.object({
+  path: z.string(),
+  action: actionSchema.optional(),
+  expectedRevision: revision.nullable(),
+  newRevision: revision.nullable(),
+  backup: z.string().optional(),
+  backupBytes: assetSize.optional(),
+  sourceBytes: assetSize.optional(),
+  phase: z.enum(['pending', 'intent', 'applied']),
+}).strict();
+const batchSchema = z.object({
+  version,
+  id: uuid,
+  projectId: z.string(),
+  projectKey: revision,
+  ownerId: z.string(),
+  planId: uuid,
+  planDigest: revision,
+  keyHash: revision,
+  status: z.enum(['preparing', 'applying', 'complete', 'failed', 'partial', 'uncertain']),
+  operations: z.array(recordSchema).min(1).max(ASSET_BATCH_LIMITS.maxFiles),
+  errorCode: z.string().optional(),
+  createdAt: z.number().finite(),
+  restoresBatchId: uuid.optional(),
+  directories: z.array(modelDirectorySchema).max(maxModelDirectories).optional(),
+}).strict();
 const keySchema = z.object({ version, projectKey: revision, planId: uuid, digest: revision, batchId: uuid }).strict();
+
 function corrupt(): never { throw new AppError('STATE_CORRUPT', 'Stored write state could not be validated. No recovery was applied.'); }
+
+function isPureAssetOperations(operations: ReadonlyArray<{ path: string }>, model?: ModelBundle): boolean {
+  return !model && operations.every(op => isAssetTargetPath(op.path));
+}
+
+function operationAction(op: { action?: WriteAction; expectedRevision: string | null }): WriteAction {
+  if (op.action) return op.action;
+  return op.expectedRevision === null ? 'create' : 'replace';
+}
+
+function backupRelativeFor(batchId: string, index: number): string {
+  return `batches/${batchId.toLowerCase()}/backups/${index}.bin`;
+}
+
 function digest(plan: Omit<WritePlan, 'digest'>) {
-  const operations = plan.operations.map(op => [op.path, op.expectedRevision, op.newRevision, op.source
-    ? ['source', op.source.sourceId, op.source.path, op.source.rootKey, op.source.revision, op.source.bytes]
-    : op.data]);
+  const operations = plan.operations.map(op => {
+    if (plan.version === 5) {
+      const act = operationAction(op);
+      if (op.action === 'delete') {
+        return [op.path, 'delete', op.expectedRevision, null];
+      }
+      if (op.backupSource) {
+        return [op.path, act, op.expectedRevision, op.newRevision, ['backup', op.backupSource.batchId, op.backupSource.index, op.backupSource.bytes, op.backupSource.revision]];
+      }
+      if (op.source) {
+        return [op.path, act, op.expectedRevision, op.newRevision, ['source', op.source.sourceId, op.source.path, op.source.rootKey, op.source.revision, op.source.bytes]];
+      }
+      return [op.path, act, op.expectedRevision, op.newRevision, op.data];
+    }
+    return [op.path, op.expectedRevision, op.newRevision, op.source
+      ? ['source', op.source.sourceId, op.source.path, op.source.rootKey, op.source.revision, op.source.bytes]
+      : op.data];
+  });
   const payload: unknown[] = [plan.version, plan.id, plan.projectId, plan.projectKey, plan.ownerId, plan.sessionId, plan.createdAt, plan.expiresAt, operations, plan.restoresBatchId ?? null];
   if (plan.sources) payload.push(plan.sources.map(source => [source.sourceId, source.path, source.revision, source.rootKey]));
   if (plan.modelBundle) payload.push(plan.modelBundle);
   return hash(JSON.stringify(payload));
 }
+
 function checkedId(id: string) { if (!uuid.safeParse(id).success) throw new AppError('INVALID_ARGUMENT', 'Invalid write record identifier.'); return id; }
 function identity(path: string) { return process.platform === 'win32' ? path.toLowerCase() : path; }
 function errorCode(error: unknown): string {
   if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOSPC') return 'STORAGE_FULL';
   return error instanceof AppError ? error.code : 'WRITE_FAILED';
 }
-function checkedOperations(operations: PlannedChange[], model?: ModelBundle) {
+
+function checkedOperations(operations: PlannedChange[], model?: ModelBundle, planVersion: WritePlan['version'] = 1) {
+  const maxFiles = planVersion === 5 && isPureAssetOperations(operations, model)
+    ? ASSET_BATCH_LIMITS.maxFiles
+    : WRITE_LIMITS.maxFiles;
+  if (operations.length < 1 || operations.length > maxFiles) {
+    throw new AppError('INVALID_ARGUMENT', 'Invalid batch size.');
+  }
+
   let total = 0;
   let streamedTotal = 0;
   const paths = new Set<string>();
   for (const op of operations) {
+    if (paths.has(identity(op.path))) throw new AppError('INVALID_ARGUMENT', 'A batch cannot contain duplicate target paths.');
+    paths.add(identity(op.path));
+
+    if (planVersion === 5) {
+      if (model) corrupt();
+      if (op.action === 'delete') {
+        assertWritePath(op.path, 'delete');
+        if (op.expectedRevision === null || op.newRevision !== null) corrupt();
+        continue;
+      }
+      const act = operationAction(op);
+      if (act === 'delete') corrupt();
+      assertWritePath(op.path, act);
+      if ((act === 'create') !== (op.expectedRevision === null)) corrupt();
+      if (op.backupSource) {
+        if (op.backupSource.revision !== op.newRevision) corrupt();
+        if (op.backupSource.bytes > WRITE_LIMITS.maxFileBytes && !supportsOrdinaryAssetStreaming(op.path)) corrupt();
+        streamedTotal += op.backupSource.bytes;
+        if (streamedTotal > LARGE_ASSET_LIMITS.maxBatchBytes) {
+          throw new AppError('LIMIT_EXCEEDED', 'Large assets exceed the streaming batch limit.');
+        }
+        continue;
+      }
+      if (op.source) {
+        if (!supportsOrdinaryAssetStreaming(op.path)
+          || op.source.revision !== op.newRevision
+          || validateRelativePath(op.source.path) === '') corrupt();
+        streamedTotal += op.source.bytes;
+        if (streamedTotal > LARGE_ASSET_LIMITS.maxBatchBytes) {
+          throw new AppError('LIMIT_EXCEEDED', 'Large assets exceed the streaming batch limit.');
+        }
+        continue;
+      }
+      const data = Buffer.from(op.data, 'base64');
+      total += data.byteLength;
+      if (data.toString('base64') !== op.data
+        || data.byteLength > WRITE_LIMITS.maxFileBytes
+        || total > WRITE_LIMITS.maxBatchBytes
+        || hash(data) !== op.newRevision) corrupt();
+      continue;
+    }
+
+    // Legacy v1-v4 validation — unchanged invariants!
+    if (op.action !== undefined || op.backupSource !== undefined || op.newRevision === null) corrupt();
     if (model && op.path === model.modelPath && op.expectedRevision !== null) {
       assertReferenceableTarget(op.path);
     } else {
       assertWritePath(op.path, op.expectedRevision === null);
+      if (!model && op.expectedRevision !== null && isAssetTargetPath(op.path)) corrupt();
     }
-    if (paths.has(identity(op.path))) throw new AppError('INVALID_ARGUMENT', 'A batch cannot contain duplicate target paths.');
-    paths.add(identity(op.path));
     if (op.source) {
       const validTarget = model
         ? op.path.startsWith(`${model.directory}/`) && (op.path !== model.modelPath || op.source.bytes <= WRITE_LIMITS.maxFileBytes)
@@ -135,7 +322,7 @@ function modelTargetBindings(model: ModelBundle): ModelDependencyRevision[] {
   ];
 }
 
-type ModelOperation = Pick<PlannedChange, 'path' | 'source'> & { newRevision?: string };
+type ModelOperation = Pick<PlannedChange, 'path' | 'source'> & { newRevision?: string | null };
 
 export function checkedModelDirectories(model: ModelBundle, operations: readonly ModelOperation[]): string[] {
   const root = checkedModelDirectory(model.directory);
@@ -251,9 +438,19 @@ export function modelExistingDirectories(model: ModelBundle, operations: readonl
   checkedModelDirectories(model, operations);
   return model.directories.filter(item => item.state === 'existing');
 }
+
 function summarize(record: BatchRecord, replayed = false): ApplyResult {
   return { batchId: record.id, status: record.status, operations: structuredClone(record.operations), ...(record.errorCode ? { errorCode: record.errorCode } : {}), replayed };
 }
+
+interface PreflightSnapshot {
+  bytes: Buffer | null;
+  revision: string | null;
+  identity?: BigIntStats;
+  streamBackup?: boolean;
+  targetBytes?: number;
+}
+
 export interface CoordinatorOptions {
   sessions?: SessionManager;
   locks?: ProjectLocks;
@@ -287,15 +484,69 @@ export class WriteCoordinator {
     await locks.validateIsolation(ownedConfig);
     return new WriteCoordinator(ownedConfig, await StateStore.create(stateRoot, ownedConfig), { ...options, locks });
   }
-  async plan(ownerId: string, sessionId: string, projectId: string, changes: CoordinatorChange[], restoresBatchId?: string, sources?: SourceRevision[], modelBundle?: ModelBundle): Promise<WritePlan> {
+  async plan(
+    ownerId: string,
+    sessionId: string,
+    projectId: string,
+    changes: CoordinatorChange[],
+    restoresBatchId?: string,
+    sources?: SourceRevision[],
+    modelBundle?: ModelBundle,
+  ): Promise<WritePlan> {
     const project = getProject(this.config, projectId);
     if (modelBundle?.previousPlanId) await this.assertModelContinuation(projectId, modelBundle);
-    if (!Array.isArray(changes) || changes.length < 1 || changes.length > WRITE_LIMITS.maxFiles) throw new AppError('INVALID_ARGUMENT', 'Invalid batch size.');
-    if (changes.reduce((total, change) => total + ('bytes' in change ? change.bytes?.byteLength ?? 0 : 0), 0) > WRITE_LIMITS.maxBatchBytes) throw new AppError('LIMIT_EXCEEDED', 'The batch exceeds the configured byte limit.');
+    if (!Array.isArray(changes) || changes.length < 1) {
+      throw new AppError('INVALID_ARGUMENT', 'Invalid batch size.');
+    }
+    const maxFiles = isPureAssetOperations(changes, modelBundle)
+      ? ASSET_BATCH_LIMITS.maxFiles
+      : WRITE_LIMITS.maxFiles;
+    if (changes.length > maxFiles) {
+      throw new AppError('INVALID_ARGUMENT', 'Invalid batch size.');
+    }
+    if (changes.reduce((total, change) => total + ('bytes' in change ? change.bytes?.byteLength ?? 0 : 0), 0) > WRITE_LIMITS.maxBatchBytes) {
+      throw new AppError('LIMIT_EXCEEDED', 'The batch exceeds the configured byte limit.');
+    }
+
+    const needsV5 = !modelBundle && (
+      changes.length > WRITE_LIMITS.maxFiles
+      || changes.some(change =>
+        ('action' in change && change.action === 'delete')
+        || 'backupSource' in change
+        || ('source' in change && (change.expectedRevision !== null || change.source.bytes <= WRITE_LIMITS.maxFileBytes))
+        || (!('source' in change) && !('action' in change && change.action === 'delete') && change.expectedRevision !== null && isAssetTargetPath(change.path))
+      )
+    );
+
     const operations: PlannedChange[] = changes.map(change => {
+      if ('action' in change && change.action === 'delete') {
+        const checked = deleteOperation.safeParse({
+          path: assertWritePath(change.path, 'delete'),
+          action: 'delete',
+          expectedRevision: change.expectedRevision,
+          newRevision: null,
+        });
+        if (!checked.success) throw new AppError('INVALID_ARGUMENT', 'Invalid delete descriptor.');
+        return checked.data;
+      }
+      if ('backupSource' in change) {
+        const act = change.action;
+        if (act !== 'create' && act !== 'replace') throw new AppError('INVALID_ARGUMENT', 'Invalid backup restore action.');
+        const checked = backupRestoreOperation.safeParse({
+          path: assertWritePath(change.path, act),
+          action: act,
+          expectedRevision: change.expectedRevision,
+          newRevision: change.backupSource.revision,
+          backupSource: change.backupSource,
+        });
+        if (!checked.success) throw new AppError('INVALID_ARGUMENT', 'Invalid backup restore descriptor.');
+        return checked.data;
+      }
       if ('source' in change) {
+        const act: 'create' | 'replace' = change.action ?? (change.expectedRevision === null ? 'create' : 'replace');
         const checked = streamedOperation.safeParse({
-          path: assertWritePath(change.path, true),
+          path: assertWritePath(change.path, act),
+          ...(needsV5 && change.action ? { action: act } : {}),
           expectedRevision: change.expectedRevision,
           newRevision: change.source.revision,
           source: change.source,
@@ -303,27 +554,64 @@ export class WriteCoordinator {
         if (!checked.success) throw new AppError('INVALID_ARGUMENT', 'Invalid streamed asset descriptor.');
         return checked.data;
       }
-      if (!(change.bytes instanceof Uint8Array) || change.bytes.byteLength > WRITE_LIMITS.maxFileBytes || !revision.nullable().safeParse(change.expectedRevision).success) throw new AppError('INVALID_ARGUMENT', 'Invalid change payload or base revision.');
+      if (!(change.bytes instanceof Uint8Array) || change.bytes.byteLength > WRITE_LIMITS.maxFileBytes || !revision.nullable().safeParse(change.expectedRevision).success) {
+        throw new AppError('INVALID_ARGUMENT', 'Invalid change payload or base revision.');
+      }
       const bytes = Buffer.from(change.bytes);
       const path = modelBundle && change.path === modelBundle.modelPath && change.expectedRevision !== null
         ? assertReferenceableTarget(change.path)
         : assertWritePath(change.path, change.expectedRevision === null);
       return { path, expectedRevision: change.expectedRevision, newRevision: hash(bytes), data: bytes.toString('base64') };
     });
-    checkedOperations(operations, modelBundle);
-    if (modelBundle) checkedModelDirectories(modelBundle, operations);
-    const planVersion = modelBundle
+
+    const planVersion: WritePlan['version'] = modelBundle
       ? modelBundle.directories !== undefined ? 4 : 3
-      : operations.some(operation => operation.source) ? 2 : 1;
-    if ((planVersion !== 1 && restoresBatchId) || (modelBundle && sources?.length)) corrupt();
-    if (!restoresBatchId) operations.forEach(op => assertReferenceableTarget(op.path));
+      : needsV5
+        ? 5
+        : operations.some(operation => operation.source) ? 2 : 1;
+
+    checkedOperations(operations, modelBundle, planVersion);
+    if (modelBundle) checkedModelDirectories(modelBundle, operations);
+    if ((planVersion !== 1 && planVersion !== 5 && restoresBatchId) || (modelBundle && sources?.length)) corrupt();
+    if (!restoresBatchId) {
+      operations.forEach(op => {
+        if (op.action !== 'delete') assertReferenceableTarget(op.path);
+      });
+    }
     const session = this.sessions.require(sessionId, ownerId, projectId, operations.map(op => op.path));
     const projectKey = await canonicalProjectKey(project.root);
-    await this.preflight(project, operations, modelBundle);
-    const checkedSources = sources?.length ? z.array(sourceSchema).min(1).max(WRITE_LIMITS.maxFiles).parse(sources) : undefined;
+    const snapshots = await this.preflight(project, operations, modelBundle, planVersion);
+    if (planVersion === 5) {
+      let plannedBackupBytes = 0;
+      for (let index = 0; index < operations.length; index++) {
+        const op = operations[index];
+        if (op.expectedRevision === null) continue;
+        const snapshot = snapshots[index];
+        plannedBackupBytes += snapshot.targetBytes ?? snapshot.bytes?.byteLength ?? 0;
+        if (plannedBackupBytes > LARGE_ASSET_LIMITS.maxBatchBytes) {
+          throw new AppError('LIMIT_EXCEEDED', 'Total backup bytes exceed the configured batch limit.');
+        }
+      }
+    }
+    const maxSources = planVersion === 5 ? ASSET_BATCH_LIMITS.maxFiles : WRITE_LIMITS.maxFiles;
+    const checkedSources = sources?.length ? z.array(sourceSchema).min(1).max(maxSources).parse(sources) : undefined;
     await this.validateSources(checkedSources);
     await this.validateStreamedSources(operations);
-    const unsigned: Omit<WritePlan, 'digest'> = { version: planVersion, id: randomUUID(), projectId, projectKey, ownerId, sessionId, createdAt: this.now(), expiresAt: session.expiresAt, operations, ...(restoresBatchId ? { restoresBatchId: checkedId(restoresBatchId) } : {}), ...(checkedSources ? { sources: checkedSources } : {}), ...(modelBundle ? { modelBundle } : {}) };
+    await this.validateBackupSources(operations);
+    const unsigned: Omit<WritePlan, 'digest'> = {
+      version: planVersion,
+      id: randomUUID(),
+      projectId,
+      projectKey,
+      ownerId,
+      sessionId,
+      createdAt: this.now(),
+      expiresAt: session.expiresAt,
+      operations,
+      ...(restoresBatchId ? { restoresBatchId: checkedId(restoresBatchId) } : {}),
+      ...(checkedSources ? { sources: checkedSources } : {}),
+      ...(modelBundle ? { modelBundle } : {}),
+    };
     const plan: WritePlan = { ...unsigned, digest: digest(unsigned) };
     await this.store.createJson(`plans/${plan.id}.json`, plan);
     return structuredClone(plan);
@@ -399,12 +687,19 @@ export class WriteCoordinator {
     const plan = parsed.data;
     if (plan.id !== id || digest(plan) !== plan.digest) corrupt();
     const hasSource = plan.operations.some(operation => 'source' in operation);
-    if ((plan.version === 1 && hasSource) || (plan.version !== 1 && !hasSource && plan.version !== 4)
-      || (plan.version !== 1 && plan.restoresBatchId) || !((plan.version === 3 || plan.version === 4) === !!plan.modelBundle)
-      || (plan.version === 3 && plan.modelBundle && extendedModel(plan.modelBundle))
-      || (plan.version === 4 && plan.modelBundle && !extendedModel(plan.modelBundle))
-      || (plan.modelBundle && plan.sources)) corrupt();
-    checkedOperations(plan.operations, plan.modelBundle);
+    const hasBackupSource = plan.operations.some(operation => 'backupSource' in operation);
+    const hasDelete = plan.operations.some(operation => operation.action === 'delete');
+    if (plan.version !== 5) {
+      if (hasBackupSource || hasDelete) corrupt();
+      if ((plan.version === 1 && hasSource) || (plan.version !== 1 && !hasSource && plan.version !== 4)
+        || (plan.version !== 1 && plan.restoresBatchId) || !((plan.version === 3 || plan.version === 4) === !!plan.modelBundle)
+        || (plan.version === 3 && plan.modelBundle && extendedModel(plan.modelBundle))
+        || (plan.version === 4 && plan.modelBundle && !extendedModel(plan.modelBundle))
+        || (plan.modelBundle && plan.sources)) corrupt();
+    } else if (plan.modelBundle) {
+      corrupt();
+    }
+    checkedOperations(plan.operations, plan.modelBundle, plan.version);
     if (plan.modelBundle) checkedModelDirectories(plan.modelBundle, plan.operations);
     for (const source of plan.sources ?? []) validateRelativePath(source.path);
     return plan;
@@ -418,13 +713,28 @@ export class WriteCoordinator {
     }
   }
   private async validateStreamedSources(operations: PlannedChange[]) {
-    for (const { source } of operations) {
-      if (!source) continue;
+    for (const op of operations) {
+      if (!op.source) continue;
+      const { source } = op;
       let current;
       try { current = await describeAssetSource(this.config, source.sourceId, source.path); }
       catch { throw new AppError('SOURCE_CHANGED', 'A large asset source is unavailable. Recreate the plan.'); }
       if (current.bytes !== source.bytes || current.revision !== source.revision || current.rootKey !== source.rootKey) {
         throw new AppError('SOURCE_CHANGED', 'A large asset source changed after planning. Recreate the plan.');
+      }
+    }
+  }
+  private async validateBackupSources(operations: PlannedChange[]) {
+    for (const op of operations) {
+      if (!op.backupSource) continue;
+      const { backupSource } = op;
+      const verified = await this.store.verifyBackupStream(
+        backupRelativeFor(backupSource.batchId, backupSource.index),
+        backupSource.revision,
+        backupSource.bytes,
+      );
+      if (!verified.ok || verified.bytes !== backupSource.bytes) {
+        throw new AppError('RECOVERY_CONFLICT', 'A backup source is missing or no longer matches its recorded hash.');
       }
     }
   }
@@ -438,8 +748,17 @@ export class WriteCoordinator {
     if (record.version !== plan.version || record.planDigest !== plan.digest || plan.projectId !== record.projectId || plan.projectKey !== record.projectKey || record.ownerId !== plan.ownerId || record.restoresBatchId !== plan.restoresBatchId || record.operations.length !== plan.operations.length) corrupt();
     record.operations.forEach((op, index) => {
       const expected = plan.operations[index];
-      if (op.path !== expected.path || op.expectedRevision !== expected.expectedRevision || op.newRevision !== expected.newRevision || op.sourceBytes !== expected.source?.bytes || (op.backup !== undefined && op.backup !== `batches/${record.id}/backups/${index}.bin`)) corrupt();
+      const expectedBytes = expected.source?.bytes ?? expected.backupSource?.bytes;
+      const expectedAction = plan.version === 5 ? expected.action : undefined;
+      if (op.path !== expected.path
+        || op.expectedRevision !== expected.expectedRevision
+        || op.newRevision !== expected.newRevision
+        || op.sourceBytes !== expectedBytes
+        || (plan.version === 5 && expectedAction === 'delete' && op.action !== 'delete')
+        || (op.action !== undefined && op.action !== expectedAction)
+        || (op.backup !== undefined && op.backup !== backupRelativeFor(record.id, index))) corrupt();
       if (op.expectedRevision === null && op.backup !== undefined) corrupt();
+      if (plan.version !== 5 && (op.action !== undefined || op.backupBytes !== undefined)) corrupt();
       if (record.status === 'complete' && (op.phase !== 'applied' || (op.expectedRevision !== null && !op.backup))) corrupt();
     });
     const expectedDirectories = plan.modelBundle ? modelCreateDirectories(plan.modelBundle, plan.operations) : [];
@@ -449,7 +768,12 @@ export class WriteCoordinator {
         || (record.status === 'complete' && directory.phase !== 'created'))) corrupt();
     return { record, modelBundle: plan.modelBundle };
   }
-  private async preflight(project: ProjectConfig, operations: PlannedChange[], model?: ModelBundle) {
+  private async preflight(
+    project: ProjectConfig,
+    operations: PlannedChange[],
+    model?: ModelBundle,
+    planVersion: WritePlan['version'] = 1,
+  ): Promise<PreflightSnapshot[]> {
     if (model) {
       checkedModelDirectories(model, operations);
       for (const directory of modelExistingDirectories(model, operations)) {
@@ -462,7 +786,7 @@ export class WriteCoordinator {
         if (createDirectories.some(parent => parent !== path && path.startsWith(`${parent}/`))) continue;
         await assertCreateTargetAbsent(project.root, path);
       }
-      const snapshots = [];
+      const snapshots: PreflightSnapshot[] = [];
       const willCreateParent = (path: string) => createDirectories.some(directory =>
         path.startsWith(`${directory}/`));
       for (const op of operations) {
@@ -485,15 +809,58 @@ export class WriteCoordinator {
       }
       return snapshots;
     }
-    const snapshots = [];
+    const snapshots: PreflightSnapshot[] = [];
     for (const op of operations) {
-      if (op.source) {
-        await assertCreateTargetAbsent(project.root, op.path);
-        snapshots.push({ bytes: null, revision: null });
+      if (op.action === 'delete') {
+        const current = await targetRevisionAndIdentity(project.root, op.path, LARGE_ASSET_LIMITS.maxFileBytes);
+        if (!current || current.revision !== op.expectedRevision) {
+          throw new AppError('REVISION_CONFLICT', 'A delete target no longer matches the reviewed base revision.');
+        }
+        if (!supportsOrdinaryAssetStreaming(op.path) && current.bytes > WRITE_LIMITS.maxFileBytes) {
+          throw new AppError('FILE_TOO_LARGE', 'Non-streamable asset exceeds the 1 MiB limit for deletion.');
+        }
+        snapshots.push({ bytes: null, revision: current.revision, identity: current.identity, streamBackup: true, targetBytes: current.bytes });
+        continue;
+      }
+      if (op.source || op.backupSource) {
+        if (op.expectedRevision === null) {
+          await assertCreateTargetAbsent(project.root, op.path);
+          snapshots.push({ bytes: null, revision: null });
+        } else {
+          const current = await targetRevisionAndIdentity(project.root, op.path, LARGE_ASSET_LIMITS.maxFileBytes);
+          if (!current || current.revision !== op.expectedRevision) {
+            throw new AppError('REVISION_CONFLICT', 'A target no longer matches the reviewed base revision.');
+          }
+          if (!supportsOrdinaryAssetStreaming(op.path) && current.bytes > WRITE_LIMITS.maxFileBytes) {
+            throw new AppError('FILE_TOO_LARGE', 'Non-streamable asset exceeds the 1 MiB limit for replacement.');
+          }
+          snapshots.push({ bytes: null, revision: current.revision, identity: current.identity, streamBackup: true, targetBytes: current.bytes });
+        }
+        continue;
+      }
+      if (planVersion === 5 && op.expectedRevision !== null && isAssetTargetPath(op.path)) {
+        const current = await targetRevisionAndIdentity(project.root, op.path, LARGE_ASSET_LIMITS.maxFileBytes);
+        if (!current || current.revision !== op.expectedRevision) {
+          throw new AppError('REVISION_CONFLICT', 'A target no longer matches the reviewed base revision.');
+        }
+        if (!supportsOrdinaryAssetStreaming(op.path) && current.bytes > WRITE_LIMITS.maxFileBytes) {
+          throw new AppError('FILE_TOO_LARGE', 'Non-streamable asset exceeds the 1 MiB limit for replacement.');
+        }
+        if (current.bytes <= WRITE_LIMITS.maxFileBytes) {
+          const snapshot = await snapshotTarget(project.root, op.path);
+          if (snapshot.revision !== op.expectedRevision) {
+            throw new AppError('REVISION_CONFLICT', 'A target no longer matches the reviewed base revision.');
+          }
+          snapshots.push({ bytes: snapshot.bytes, revision: snapshot.revision, identity: current.identity, targetBytes: current.bytes });
+        } else {
+          snapshots.push({ bytes: null, revision: current.revision, identity: current.identity, streamBackup: true, targetBytes: current.bytes });
+        }
         continue;
       }
       const snapshot = await snapshotTarget(project.root, op.path);
-      if (snapshot.revision !== op.expectedRevision) throw new AppError(op.expectedRevision === null ? 'TARGET_EXISTS' : 'REVISION_CONFLICT', 'A target no longer matches the reviewed base revision.');
+      if (snapshot.revision !== op.expectedRevision) {
+        throw new AppError(op.expectedRevision === null ? 'TARGET_EXISTS' : 'REVISION_CONFLICT', 'A target no longer matches the reviewed base revision.');
+      }
       snapshots.push(snapshot);
     }
     return snapshots;
@@ -529,18 +896,46 @@ export class WriteCoordinator {
       const authorize = () => { this.sessions.require(sessionId, ownerId, plan.projectId, paths); };
       if (model) authorize();
       if (plan.sessionId !== sessionId || plan.expiresAt <= this.now()) throw new AppError('SESSION_EXPIRED', 'Create a fresh plan after a new handoff.');
-      if (!plan.restoresBatchId) plan.operations.forEach(op => assertReferenceableTarget(op.path));
+      if (!plan.restoresBatchId) {
+        plan.operations.forEach(op => {
+          if (op.action !== 'delete') assertReferenceableTarget(op.path);
+        });
+      }
       await this.fault('after-lock');
       if (await this.capabilityCheck(project) !== true) throw new AppError('UNSUPPORTED_CAPABILITY', 'Current Terre capabilities and project mapping could not be verified.');
-      let snapshots;
+      let snapshots: PreflightSnapshot[];
       try {
         await this.validateSources(plan.sources);
         await this.validateStreamedSources(plan.operations);
-        snapshots = await this.preflight(project, plan.operations, model);
+        await this.validateBackupSources(plan.operations);
+        snapshots = await this.preflight(project, plan.operations, model, plan.version);
       }
       catch (error) { this.sessions.pause(sessionId); throw error; }
       await this.fault('after-preflight');
-      const record: BatchRecord = { version: plan.version, id: randomUUID(), projectId: plan.projectId, projectKey: plan.projectKey, ownerId, planId, planDigest: plan.digest, keyHash, status: 'preparing', operations: plan.operations.map(op => ({ path: op.path, expectedRevision: op.expectedRevision, newRevision: op.newRevision, ...(op.source ? { sourceBytes: op.source.bytes } : {}), phase: 'pending' })), createdAt: this.now(), ...(plan.restoresBatchId ? { restoresBatchId: plan.restoresBatchId } : {}) };
+      const record: BatchRecord = {
+        version: plan.version,
+        id: randomUUID(),
+        projectId: plan.projectId,
+        projectKey: plan.projectKey,
+        ownerId,
+        planId,
+        planDigest: plan.digest,
+        keyHash,
+        status: 'preparing',
+        operations: plan.operations.map(op => {
+          const sourceBytes = op.source?.bytes ?? op.backupSource?.bytes;
+          return {
+            path: op.path,
+            ...(plan.version === 5 && op.action ? { action: op.action } : {}),
+            expectedRevision: op.expectedRevision,
+            newRevision: op.newRevision,
+            ...(sourceBytes !== undefined ? { sourceBytes } : {}),
+            phase: 'pending',
+          };
+        }),
+        createdAt: this.now(),
+        ...(plan.restoresBatchId ? { restoresBatchId: plan.restoresBatchId } : {}),
+      };
       if (model) record.directories = modelCreateDirectories(model, plan.operations).map(path => ({ path, phase: 'pending' }));
       const validateModelExistingDirectories = async () => {
         if (!model) return;
@@ -576,11 +971,42 @@ export class WriteCoordinator {
       try {
         await this.store.createJson(keyPath, { version: plan.version, projectKey: plan.projectKey, planId, digest: plan.digest, batchId: record.id });
         backingUp = true;
+        let totalBackupBytes = 0;
         for (let index = 0; index < snapshots.length; index++) {
-          const bytes = snapshots[index].bytes;
-          if (bytes !== null) {
+          const snapshot = snapshots[index];
+          const op = plan.operations[index];
+          if (snapshot.streamBackup && snapshot.revision !== null) {
+            const expectedBytes = snapshot.targetBytes ?? 0;
+            if (totalBackupBytes + expectedBytes > LARGE_ASSET_LIMITS.maxBatchBytes) {
+              throw new AppError('LIMIT_EXCEEDED', 'Total backup bytes exceed the configured batch limit.');
+            }
+            await this.fault('before-backup', index);
+            const sourcePath = await resolveSafe(project.root, op.path);
+            const streamed = await this.store.writeBackupStream(
+              record.id,
+              index,
+              LARGE_ASSET_LIMITS.maxFileBytes,
+              snapshot.revision,
+              sourcePath,
+            );
+            totalBackupBytes += streamed.bytes;
+            if (totalBackupBytes > LARGE_ASSET_LIMITS.maxBatchBytes) {
+              throw new AppError('LIMIT_EXCEEDED', 'Total backup bytes exceed the configured batch limit.');
+            }
+            record.operations[index].backup = streamed.relative;
+            record.operations[index].backupBytes = streamed.bytes;
+            await this.store.replaceJson(journalPath, record);
+          } else if (snapshot.bytes !== null) {
+            const bytes = snapshot.bytes;
+            if (plan.version === 5 && totalBackupBytes + bytes.byteLength > LARGE_ASSET_LIMITS.maxBatchBytes) {
+              throw new AppError('LIMIT_EXCEEDED', 'Total backup bytes exceed the configured batch limit.');
+            }
             await this.fault('before-backup', index);
             record.operations[index].backup = await this.store.writeBackup(record.id, index, bytes);
+            if (plan.version === 5) {
+              record.operations[index].backupBytes = bytes.byteLength;
+              totalBackupBytes += bytes.byteLength;
+            }
             await this.store.replaceJson(journalPath, record);
           }
         }
@@ -588,7 +1014,8 @@ export class WriteCoordinator {
         await this.fault('after-backups');
         await this.validateSources(plan.sources);
         if (model) await this.validateStreamedSources(plan.operations);
-        await this.preflight(project, plan.operations, model);
+        await this.validateBackupSources(plan.operations);
+        await this.preflight(project, plan.operations, model, plan.version);
         record.status = 'applying';
         await this.store.replaceJson(journalPath, record);
         for (const [index, directory] of (record.directories ?? []).entries()) {
@@ -613,13 +1040,14 @@ export class WriteCoordinator {
         for (let index = 0; index < plan.operations.length; index++) {
           authorize();
           const op = plan.operations[index];
+          const snapshot = snapshots[index];
           await validateModelTargetBindings();
           const validateModelDependencies = async () => {
             if (model && op.path === model.modelPath) {
               const dependencies = model.dependencies
                 ?? plan.operations.slice(0, index).map(dependency => ({
                   path: dependency.path,
-                  revision: dependency.newRevision,
+                  revision: dependency.newRevision!,
                 }));
               for (const dependency of dependencies) {
                 authorize();
@@ -632,31 +1060,118 @@ export class WriteCoordinator {
               await validateAncestors(op.path);
             }
           };
-          if (op.source) {
-            if (model) await validateAncestors(op.path);
-            await assertCreateTargetAbsent(project.root, op.path);
+
+          let deleteIdentity: BigIntStats | undefined;
+          if (op.action === 'delete') {
+            const current = await targetRevisionAndIdentity(project.root, op.path, LARGE_ASSET_LIMITS.maxFileBytes);
+            if (!current || current.revision !== op.expectedRevision) {
+              throw new AppError('REVISION_CONFLICT', 'A target changed during the batch. Inspect the recorded outcome.');
+            }
+            deleteIdentity = current.identity;
+          } else if (op.source || op.backupSource) {
+            if (op.expectedRevision === null) {
+              if (model) await validateAncestors(op.path);
+              await assertCreateTargetAbsent(project.root, op.path);
+            } else {
+              const current = await targetRevisionAndIdentity(project.root, op.path, LARGE_ASSET_LIMITS.maxFileBytes);
+              if (!current || current.revision !== op.expectedRevision) {
+                throw new AppError('REVISION_CONFLICT', 'A target changed during the batch. Inspect the recorded outcome.');
+              }
+            }
+          } else if (snapshot.streamBackup && op.expectedRevision !== null) {
+            const current = await targetRevisionAndIdentity(project.root, op.path, LARGE_ASSET_LIMITS.maxFileBytes);
+            if (!current || current.revision !== op.expectedRevision) {
+              throw new AppError('REVISION_CONFLICT', 'A target changed during the batch. Inspect the recorded outcome.');
+            }
           } else {
             const current = await snapshotTarget(project.root, op.path);
             if (current.revision !== op.expectedRevision) throw new AppError('REVISION_CONFLICT', 'A target changed during the batch. Inspect the recorded outcome.');
           }
+
           record.operations[index].phase = 'intent';
           await this.store.replaceJson(journalPath, record);
           await this.fault('before-write', index);
           authorize();
-          if (op.source) {
+
+          if (op.action === 'delete') {
+            await deleteTarget(project.root, op.path, op.expectedRevision, deleteIdentity, authorize);
+          } else if (op.backupSource) {
+            const backupSource = op.backupSource;
+            const backupRelative = backupRelativeFor(backupSource.batchId, backupSource.index);
+            const streamFromBackup = (write: (chunk: Buffer) => Promise<void>) =>
+              this.store.streamBackupChunks(backupRelative, backupSource.revision, backupSource.bytes, async chunk => {
+                authorize();
+                await write(chunk);
+                await this.fault('after-stream-chunk', index);
+              });
+            if (op.expectedRevision === null) {
+              await publishStreamedAsset(
+                project.root,
+                op.path,
+                backupSource,
+                streamFromBackup,
+                record.id,
+                index,
+                authorize,
+              );
+            } else {
+              await publishStreamedReplace(
+                project.root,
+                op.path,
+                op.expectedRevision,
+                backupSource,
+                streamFromBackup,
+                record.id,
+                index,
+                authorize,
+              );
+            }
+          } else if (op.source) {
             const source = op.source;
-            await publishStreamedAsset(project.root, op.path, source, write =>
+            const streamFromSource = (write: (chunk: Buffer) => Promise<void>) =>
               copyAssetSource(this.config, source.sourceId, source.path, source, async chunk => {
                 authorize();
                 await write(chunk);
                 await this.fault('after-stream-chunk', index);
-              }), record.id, index, authorize, model && {
+              });
+            if (op.expectedRevision === null) {
+              await publishStreamedAsset(project.root, op.path, source, streamFromSource, record.id, index, authorize, model && {
                 directory: model.directory,
                 validateBeforePublish: async () => {
                   await validateModelTargetBindings();
                   await validateModelDependencies();
                 },
               });
+            } else {
+              await publishStreamedReplace(
+                project.root,
+                op.path,
+                op.expectedRevision,
+                source,
+                streamFromSource,
+                record.id,
+                index,
+                authorize,
+              );
+            }
+          } else if (snapshot.streamBackup && op.expectedRevision !== null) {
+            const data = Buffer.from(op.data, 'base64');
+            await publishStreamedReplace(
+              project.root,
+              op.path,
+              op.expectedRevision,
+              { bytes: data.byteLength, revision: op.newRevision },
+              async write => {
+                for (let offset = 0; offset < data.byteLength; offset += LARGE_ASSET_LIMITS.chunkBytes) {
+                  authorize();
+                  await write(data.subarray(offset, Math.min(offset + LARGE_ASSET_LIMITS.chunkBytes, data.byteLength)));
+                  await this.fault('after-stream-chunk', index);
+                }
+              },
+              record.id,
+              index,
+              authorize,
+            );
           } else {
             await validateModelDependencies();
             await validateModelTargetBindings();
@@ -688,7 +1203,12 @@ export class WriteCoordinator {
           if (index !== -1) {
             const op = record.operations[index];
             try {
-              await assertCreateTargetAbsent(project.root, op.path);
+              if (op.expectedRevision === null) {
+                await assertCreateTargetAbsent(project.root, op.path);
+              } else {
+                const current = await targetRevisionAndIdentity(project.root, op.path, LARGE_ASSET_LIMITS.maxFileBytes);
+                if (!current || current.revision !== op.expectedRevision) throw new Error('changed');
+              }
               if (!(await inspectStreamedStaging(project.root, op.path, record.id, index, model?.directory)).present) op.phase = 'pending';
             } catch { /* keep an uncertain outcome if the disk state cannot be established */ }
           }
@@ -739,35 +1259,74 @@ export class WriteCoordinator {
       const missingParent = directories.some(directory => directory.diskState === 'missing' && op.path.startsWith(`${directory.path}/`));
       let currentRevision: string | null | undefined;
       try {
-        currentRevision = missingParent ? null : op.sourceBytes === undefined
-          ? (await snapshotTarget(project.root, op.path)).revision
-          : await streamedTargetRevision(project.root, op.path, modelBundle?.directory);
+        if (missingParent) {
+          currentRevision = null;
+        } else if (op.action === 'delete' || op.backupBytes !== undefined || (isAssetTargetPath(op.path) && !modelBundle)) {
+          currentRevision = (await targetRevisionAndIdentity(project.root, op.path, LARGE_ASSET_LIMITS.maxFileBytes, { allowHardlink: op.expectedRevision === null }))?.revision ?? null;
+        } else if (op.sourceBytes === undefined) {
+          currentRevision = (await snapshotTarget(project.root, op.path)).revision;
+        } else {
+          currentRevision = await streamedTargetRevision(project.root, op.path, modelBundle?.directory);
+        }
       } catch { currentRevision = undefined; }
       let backupVerified = false;
-      if (op.backup) {
-        try { backupVerified = hash(await this.store.readBackup(op.backup)) === op.expectedRevision; } catch { /* incomplete/corrupt backup remains unavailable */ }
+      if (op.backup && op.expectedRevision !== null) {
+        try {
+          if (op.backupBytes !== undefined || op.sourceBytes !== undefined) {
+            backupVerified = (await this.store.verifyBackupStream(op.backup, op.expectedRevision, LARGE_ASSET_LIMITS.maxFileBytes)).ok;
+          } else {
+            backupVerified = hash(await this.store.readBackup(op.backup)) === op.expectedRevision;
+          }
+        } catch { /* incomplete/corrupt backup remains unavailable */ }
       }
-      const diskState = currentRevision === undefined ? 'unreadable' : currentRevision === null ? 'missing' : currentRevision === op.newRevision ? 'planned' : currentRevision === op.expectedRevision ? 'original' : 'changed';
+      const diskState = op.action === 'delete'
+        ? currentRevision === undefined
+          ? 'unreadable'
+          : currentRevision === null
+            ? 'missing'
+            : currentRevision === op.expectedRevision
+              ? 'original'
+              : 'changed'
+        : currentRevision === undefined
+          ? 'unreadable'
+          : currentRevision === null
+            ? 'missing'
+            : currentRevision === op.newRevision
+              ? 'planned'
+              : currentRevision === op.expectedRevision
+                ? 'original'
+                : 'changed';
       let stagingPresent: boolean | null = null;
       let staging: Awaited<ReturnType<typeof inspectStreamedStaging>> | undefined;
       try {
-        if (missingParent) {
+        if (missingParent || op.action === 'delete') {
           stagingPresent = false;
         } else if (op.sourceBytes === undefined) {
           stagingPresent = await inspectStaging(project.root, op.path, record.id, index);
-        } else {
+        } else if (supportsOrdinaryAssetStreaming(op.path) || modelBundle) {
           staging = await inspectStreamedStaging(project.root, op.path, record.id, index, modelBundle?.directory);
           stagingPresent = staging.present;
+        } else {
+          stagingPresent = await inspectStaging(project.root, op.path, record.id, index);
         }
       } catch { /* unknown is not absence */ }
+      const canRestore = op.action === 'delete'
+        ? diskState === 'missing' && backupVerified
+        : op.expectedRevision !== null && diskState === 'planned' && backupVerified;
       operations.push({
-        path: op.path, phase: op.phase, currentRevision: currentRevision ?? null, diskState, backupVerified, stagingPresent,
+        path: op.path,
+        ...(op.action ? { action: op.action } : {}),
+        phase: op.phase,
+        currentRevision: currentRevision ?? null,
+        diskState,
+        backupVerified,
+        stagingPresent,
         ...(op.sourceBytes === undefined ? {} : {
           sourceBytes: op.sourceBytes,
           stagingBytes: staging?.bytes ?? null,
           stagingVerified: staging?.present ? staging.bytes === op.sourceBytes && staging.revision === op.newRevision : null,
         }),
-        canRestore: op.expectedRevision !== null && diskState === 'planned' && backupVerified,
+        canRestore,
         ...(op.expectedRevision === null ? { limitation: 'Created files are never automatically deleted.' } : {}),
       });
     }
@@ -789,9 +1348,33 @@ export class WriteCoordinator {
     }
     return { batches, unreadableRecords };
   }
-  async restore(ownerId: string, sessionId: string, projectId: string, batchId: string, selected: { path: string; expectedRevision: string }[], idempotencyKey: string) {
-    if (!Array.isArray(selected) || selected.length < 1 || selected.length > WRITE_LIMITS.maxFiles) throw new AppError('INVALID_ARGUMENT', 'Select the files to restore.');
+  async restore(
+    ownerId: string,
+    sessionId: string,
+    projectId: string,
+    batchId: string,
+    selected: RestoreSelection[],
+    idempotencyKey: string,
+  ) {
+    if (!Array.isArray(selected) || selected.length < 1) {
+      throw new AppError('INVALID_ARGUMENT', 'Select the files to restore.');
+    }
+    const maxRestoreFiles = selected.every(entry => typeof entry?.path === 'string' && isAssetTargetPath(entry.path))
+      ? ASSET_BATCH_LIMITS.maxFiles
+      : WRITE_LIMITS.maxFiles;
+    if (selected.length > maxRestoreFiles) {
+      throw new AppError('INVALID_ARGUMENT', 'Select the files to restore.');
+    }
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(idempotencyKey)) throw new AppError('INVALID_ARGUMENT', 'Invalid idempotency key.');
+    const seen = new Set<string>();
+    for (const entry of selected) {
+      if (typeof entry?.path !== 'string' || entry.path === '' || !revision.nullable().safeParse(entry.expectedRevision).success) {
+        throw new AppError('INVALID_ARGUMENT', 'Invalid restore selection.');
+      }
+      const key = identity(entry.path);
+      if (seen.has(key)) throw new AppError('INVALID_ARGUMENT', 'Duplicate paths in restore selection.');
+      seen.add(key);
+    }
     const project = getProject(this.config, projectId);
     const projectKey = await canonicalProjectKey(project.root);
     let stored: unknown;
@@ -801,19 +1384,75 @@ export class WriteCoordinator {
       const key = keySchema.safeParse(stored);
       if (!key.success) corrupt();
       const previous = await this.readPlan(key.data.planId);
-      if (key.data.version !== previous.version || key.data.projectKey !== projectKey || key.data.digest !== previous.digest || previous.projectId !== projectId || previous.restoresBatchId !== batchId || previous.operations.length !== selected.length || previous.operations.some((op, i) => op.path !== selected[i]?.path || op.expectedRevision !== selected[i]?.expectedRevision)) throw new AppError('IDEMPOTENCY_CONFLICT', 'This key belongs to a different recovery plan.');
+      if (key.data.version !== previous.version
+        || key.data.projectKey !== projectKey
+        || key.data.digest !== previous.digest
+        || previous.projectId !== projectId
+        || previous.restoresBatchId !== batchId
+        || previous.operations.length !== selected.length
+        || previous.operations.some((op, i) => op.path !== selected[i]?.path || op.expectedRevision !== selected[i]?.expectedRevision)) {
+        throw new AppError('IDEMPOTENCY_CONFLICT', 'This key belongs to a different recovery plan.');
+      }
       return this.apply(ownerId, sessionId, previous.id, idempotencyKey);
     }
     const report = await this.inspect(projectId, batchId);
     const { record } = await this.readBatch(batchId, projectId);
-    const changes: ChangeInput[] = [];
+    const changes: CoordinatorChange[] = [];
     for (const selection of selected) {
-      const observed = report.operations.find(op => op.path === selection.path);
-      const original = record.operations.find(op => op.path === selection.path);
-      if (!observed?.canRestore || observed.currentRevision !== selection.expectedRevision || !original?.backup) throw new AppError('RECOVERY_CONFLICT', 'A selected file no longer matches this batch. Nothing was restored.');
-      const bytes = await this.store.readBackup(original.backup);
-      if (hash(bytes) !== original.expectedRevision) throw new AppError('RECOVERY_CONFLICT', 'The selected backup no longer matches its original version.');
-      changes.push({ path: selection.path, expectedRevision: selection.expectedRevision, bytes });
+      const observedIndex = report.operations.findIndex(op => op.path === selection.path);
+      const originalIndex = record.operations.findIndex(op => op.path === selection.path);
+      const observed = observedIndex === -1 ? undefined : report.operations[observedIndex];
+      const original = originalIndex === -1 ? undefined : record.operations[originalIndex];
+      if (!observed?.canRestore || !original?.backup || original.expectedRevision === null) {
+        throw new AppError('RECOVERY_CONFLICT', 'A selected file no longer matches this batch. Nothing was restored.');
+      }
+      if (original.action === 'delete') {
+        if (selection.expectedRevision !== null || observed.diskState !== 'missing' || observed.currentRevision !== null) {
+          throw new AppError('RECOVERY_CONFLICT', 'A deleted file cannot be restored because it is no longer absent on disk.');
+        }
+      } else if (selection.expectedRevision === null || observed.currentRevision !== selection.expectedRevision) {
+        throw new AppError('RECOVERY_CONFLICT', 'A selected file no longer matches this batch. Nothing was restored.');
+      }
+
+      if (record.version === 5 || original.backupBytes !== undefined || isAssetTargetPath(selection.path)) {
+        const verified = await this.store.verifyBackupStream(
+          original.backup,
+          original.expectedRevision,
+          LARGE_ASSET_LIMITS.maxFileBytes,
+        );
+        if (!verified.ok || verified.bytes === undefined) {
+          throw new AppError('RECOVERY_CONFLICT', 'The selected backup no longer matches its original version.');
+        }
+        if (supportsOrdinaryAssetStreaming(selection.path)) {
+          changes.push({
+            path: selection.path,
+            action: selection.expectedRevision === null ? 'create' : 'replace',
+            expectedRevision: selection.expectedRevision,
+            backupSource: {
+              batchId: record.id,
+              index: originalIndex,
+              bytes: verified.bytes,
+              revision: original.expectedRevision,
+            },
+          });
+        } else {
+          const bytes = await this.store.readBackup(original.backup);
+          if (hash(bytes) !== original.expectedRevision) {
+            throw new AppError('RECOVERY_CONFLICT', 'The selected backup no longer matches its original version.');
+          }
+          changes.push({
+            path: selection.path,
+            expectedRevision: selection.expectedRevision,
+            bytes,
+          });
+        }
+      } else {
+        const bytes = await this.store.readBackup(original.backup);
+        if (hash(bytes) !== original.expectedRevision) {
+          throw new AppError('RECOVERY_CONFLICT', 'The selected backup no longer matches its original version.');
+        }
+        changes.push({ path: selection.path, expectedRevision: selection.expectedRevision, bytes });
+      }
     }
     const plan = await this.plan(ownerId, sessionId, projectId, changes, batchId);
     return this.apply(ownerId, sessionId, plan.id, idempotencyKey);

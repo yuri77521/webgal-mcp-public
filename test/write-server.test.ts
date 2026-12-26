@@ -304,6 +304,7 @@ describe('P3 real stdio write server', () => {
       const tools = (await readonly.client.listTools()).tools;
       expect(tools.map((tool) => tool.name).sort()).toEqual([
         'asset_list',
+        'asset_unused',
         'game_config_read',
         'live2d_model_discover',
         'live2d_model_entries',
@@ -322,7 +323,7 @@ describe('P3 real stdio write server', () => {
     }
 
     const writeTools = (await client.listTools()).tools.map((tool) => tool.name);
-    expect(writeTools).toHaveLength(23);
+    expect(writeTools).toHaveLength(24);
     expect(writeTools).toEqual(expect.arrayContaining([
       'asset_source_list',
       'asset_source_inspect',

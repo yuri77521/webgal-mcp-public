@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { AppError } from '../../src/errors.js';
 import { SessionManager } from '../../src/changes/sessions.js';
-import { WRITE_LIMITS, type Attestation } from '../../src/changes/types.js';
+import { ASSET_BATCH_LIMITS, WRITE_LIMITS, type Attestation } from '../../src/changes/types.js';
 
 const attestation: Attestation = {
   source: 'user-message',
@@ -110,7 +110,24 @@ describe('SessionManager', () => {
         'owner',
         'project',
         attestation,
-        Array.from({ length: WRITE_LIMITS.maxFiles + 1 }, (_, index) => `scene/${index}.txt`)
+        Array.from({ length: WRITE_LIMITS.maxFiles + 1 }, (_, index) => `game/scene/${index}.txt`)
+      ),
+      'INVALID_ARGUMENT'
+    );
+    expect(
+      manager.begin(
+        'owner',
+        'project',
+        attestation,
+        Array.from({ length: ASSET_BATCH_LIMITS.maxFiles }, (_, index) => `game/vocal/v${index}.ogg`)
+      ).paths
+    ).toHaveLength(ASSET_BATCH_LIMITS.maxFiles);
+    expectAppError(
+      () => manager.begin(
+        'owner',
+        'project',
+        attestation,
+        Array.from({ length: ASSET_BATCH_LIMITS.maxFiles + 1 }, (_, index) => `game/vocal/v${index}.ogg`)
       ),
       'INVALID_ARGUMENT'
     );
@@ -231,5 +248,60 @@ describe('SessionManager', () => {
     const manager = new SessionManager(() => 1000);
     const session = manager.begin('owner', 'project', attestation, ['scene/a.txt']);
     expectAppError(() => manager.end(session.id, 'other'), 'SESSION_MISMATCH');
+  });
+
+  it('supports asset-only pathPrefixes and blocks prefix confusion and non-asset prefixes', () => {
+    const manager = new SessionManager(() => 1000);
+    const session = manager.begin(
+      'owner',
+      'project',
+      attestation,
+      [],
+      5000,
+      ['game/vocal/*', 'game/figure/hero/']
+    );
+    expect(session.paths).toEqual([]);
+    expect(session.pathPrefixes).toEqual(['game/vocal/', 'game/figure/hero/']);
+    expect(Object.isFrozen(session.pathPrefixes)).toBe(true);
+
+    expect(manager.require(session.id, 'owner', 'project', ['game/vocal/a.ogg', 'game/vocal/sub/b.ogg', 'game/figure/hero/idle.png']).state).toBe('active');
+    expectAppError(
+      () => manager.require(session.id, 'owner', 'project', ['game/vocal2/a.ogg']),
+      'SCOPE_MISMATCH'
+    );
+    expectAppError(
+      () => manager.require(session.id, 'owner', 'project', ['game/scene/start.txt']),
+      'SCOPE_MISMATCH'
+    );
+    expectAppError(
+      () => manager.require(session.id, 'owner', 'project', ['game/config.txt']),
+      'SCOPE_MISMATCH'
+    );
+    expectAppError(
+      () => manager.require(session.id, 'owner', 'project', ['game/vocal/.hidden.ogg']),
+      'SCOPE_MISMATCH'
+    );
+
+    for (const invalid of [
+      ['game/scene/*'],
+      ['game/config.txt'],
+      ['game/*'],
+      ['game/vocal'],
+      ['game/vocal/a*.ogg'],
+      ['game/vocal/**'],
+      ['game/vocal/../scene/*'],
+      ['game/vocal/.hidden/*'],
+      ['game/vocal\\*'],
+      ['game/vocal/?']
+    ]) {
+      expectAppError(
+        () => manager.begin('owner', 'project', attestation, [], 5000, invalid),
+        'PATH_INVALID'
+      );
+    }
+    expectAppError(
+      () => manager.begin('owner', 'project', attestation, [], 5000, []),
+      'INVALID_ARGUMENT'
+    );
   });
 });

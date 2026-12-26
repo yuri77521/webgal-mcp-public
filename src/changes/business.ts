@@ -6,13 +6,28 @@ import { analyzeScene, parseGameConfig, type Diagnostic } from '../analysis.js';
 import { describeAssetSource, readSource } from '../assets/source.js';
 import { getProject } from '../config.js';
 import { editGameConfig, type ConfigUpdate } from '../edits/config.js';
-import { applySceneEdits, createScene, type TextEdit } from '../edits/scenes.js';
+import {
+  applySceneOperationEdits,
+  createScene,
+  type SceneLineEdit,
+  type SceneReplaceEdit,
+  type TextEdit
+} from '../edits/scenes.js';
 import { AppError } from '../errors.js';
 import { resolveSafe, validateRelativePath } from '../filesystem.js';
+import { collectProjectReferences, isPathReferenced } from '../references.js';
 import type { AppConfig, ProjectConfig } from '../types.js';
 import type { WriteCoordinator } from './coordinator.js';
-import { assertCreateTargetAbsent, assertReferenceableTarget, snapshotTarget, supportsOrdinaryAssetStreaming } from './targets.js';
 import {
+  assertCreateTargetAbsent,
+  assertReferenceableTarget,
+  assertWritePath,
+  snapshotTarget,
+  supportsOrdinaryAssetStreaming,
+  targetRevisionAndIdentity
+} from './targets.js';
+import {
+  ASSET_BATCH_LIMITS,
   LARGE_ASSET_LIMITS,
   WRITE_LIMITS,
   type ApplyResult,
@@ -23,9 +38,18 @@ import {
 
 export type BusinessAssetKind = 'background' | 'figure' | 'bgm' | 'vocal' | 'video';
 
+export type BusinessResponseMode = 'full' | 'compact';
+
 export type BusinessOperation =
   | { type: 'create_scene'; path: string; text: string }
-  | { type: 'edit_scene'; path: string; expectedRevision: string; edits: TextEdit[] }
+  | {
+    type: 'edit_scene';
+    path: string;
+    expectedRevision: string;
+    edits?: TextEdit[];
+    replaceEdits?: SceneReplaceEdit[];
+    lineEdits?: SceneLineEdit[];
+  }
   | { type: 'edit_config'; expectedRevision: string; updates: ConfigUpdate[] }
   | {
     type: 'import_asset';
@@ -34,14 +58,30 @@ export type BusinessOperation =
     sourceId: string;
     sourcePath: string;
     expectedSourceRevision: string;
+  }
+  | {
+    type: 'replace_asset';
+    kind: BusinessAssetKind;
+    path: string;
+    expectedTargetRevision: string;
+    sourceId: string;
+    sourcePath: string;
+    expectedSourceRevision: string;
+  }
+  | {
+    type: 'delete_asset';
+    kind: BusinessAssetKind;
+    path: string;
+    expectedRevision: string;
   };
 
 export interface BusinessReviewOperation {
   type: BusinessOperation['type'];
   path: string;
   beforeRevision: string | null;
-  afterRevision: string;
+  afterRevision: string | null;
   bytes: number;
+  noOp?: boolean;
   beforeText?: string;
   afterText?: string;
   textTruncated?: boolean;
@@ -57,8 +97,18 @@ export interface BusinessReviewOperation {
   sourceRevision?: string;
 }
 
-export interface BusinessReviewDiagnostic extends Diagnostic {
+export interface BusinessCompactReviewOperation {
+  type: BusinessOperation['type'];
   path: string;
+  afterRevision: string | null;
+  bytes: number;
+  noOp?: boolean;
+}
+
+export interface BusinessReviewDiagnostic extends Omit<Diagnostic, 'startLine' | 'endLine'> {
+  path: string;
+  startLine?: number;
+  endLine?: number;
 }
 
 export interface BusinessReview {
@@ -66,7 +116,26 @@ export interface BusinessReview {
   planId: string | null;
   projectId: string;
   sessionId: string | null;
+  noOp?: boolean;
   operations: BusinessReviewOperation[];
+  diagnostics: BusinessReviewDiagnostic[];
+  diagnosticsTruncated: boolean;
+}
+
+export interface BusinessCompactReview {
+  committable: boolean;
+  planId: string | null;
+  projectId: string;
+  sessionId: string | null;
+  noOp?: boolean;
+  responseMode: 'compact';
+  summary: {
+    totalOps: number;
+    byType: Record<string, number>;
+    totalBytes: number;
+    diagnosticCounts: { error: number; warning: number; info: number };
+  };
+  operations: BusinessCompactReviewOperation[];
   diagnostics: BusinessReviewDiagnostic[];
   diagnosticsTruncated: boolean;
 }
@@ -80,7 +149,7 @@ export interface BusinessApplyResult {
   operations: Array<{
     path: string;
     beforeRevision: string | null;
-    afterRevision: string;
+    afterRevision: string | null;
     phase: 'pending' | 'intent' | 'applied';
     backupId?: string;
   }>;
@@ -97,6 +166,16 @@ const textEditSchema = z.object({
   end: z.number().int().nonnegative(),
   text: z.string().max(WRITE_LIMITS.maxFileBytes)
 }).strict();
+const sceneReplaceEditSchema = z.object({
+  target: z.string().min(1).max(WRITE_LIMITS.maxFileBytes),
+  replacement: z.string().max(WRITE_LIMITS.maxFileBytes),
+  occurrence: z.literal('unique').optional()
+}).strict();
+const sceneLineEditSchema = z.object({
+  startLine: z.number().int().min(1),
+  endLine: z.number().int().min(1),
+  text: z.string().max(WRITE_LIMITS.maxFileBytes)
+}).strict();
 const configUpdateSchema = z.object({
   key: z.string().min(1).max(128),
   value: z.string().max(WRITE_LIMITS.maxFileBytes)
@@ -111,7 +190,9 @@ const businessOperationSchema = z.discriminatedUnion('type', [
     type: z.literal('edit_scene'),
     path: z.string().min(1).max(1024),
     expectedRevision: revisionSchema,
-    edits: z.array(textEditSchema).min(1).max(1000)
+    edits: z.array(textEditSchema).min(1).max(1000).optional(),
+    replaceEdits: z.array(sceneReplaceEditSchema).min(1).max(256).optional(),
+    lineEdits: z.array(sceneLineEditSchema).min(1).max(256).optional()
   }).strict(),
   z.object({
     type: z.literal('edit_config'),
@@ -125,6 +206,21 @@ const businessOperationSchema = z.discriminatedUnion('type', [
     sourceId: z.string().min(1).max(128),
     sourcePath: z.string().min(1).max(4096),
     expectedSourceRevision: revisionSchema
+  }).strict(),
+  z.object({
+    type: z.literal('replace_asset'),
+    kind: z.enum(['background', 'figure', 'bgm', 'vocal', 'video']),
+    path: z.string().min(1).max(1024),
+    expectedTargetRevision: revisionSchema,
+    sourceId: z.string().min(1).max(128),
+    sourcePath: z.string().min(1).max(4096),
+    expectedSourceRevision: revisionSchema
+  }).strict(),
+  z.object({
+    type: z.literal('delete_asset'),
+    kind: z.enum(['background', 'figure', 'bgm', 'vocal', 'video']),
+    path: z.string().min(1).max(1024),
+    expectedRevision: revisionSchema
   }).strict()
 ]);
 
@@ -134,9 +230,11 @@ const REVIEW_DIAGNOSTIC_LIMIT = 100;
 const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 const OPERATION_RANK: Record<BusinessOperation['type'], number> = {
   import_asset: 0,
+  replace_asset: 0,
   create_scene: 1,
   edit_scene: 2,
-  edit_config: 3
+  edit_config: 3,
+  delete_asset: 4
 };
 
 function invalidArgument(message: string): never {
@@ -242,12 +340,16 @@ function sceneTarget(relative: string): string {
   return assertReferenceableTarget('game/scene/' + validated);
 }
 
-function assetTarget(kind: BusinessAssetKind, relative: string): string {
+function rawAssetTarget(kind: BusinessAssetKind, relative: string): string {
   const validated = validateRelativePath(relative);
   if (validated === '' || validated.toLowerCase().startsWith('game/')) {
     invalidArgument('Asset paths must be relative paths without a game/ prefix.');
   }
-  return assertReferenceableTarget('game/' + kind + '/' + validated);
+  return 'game/' + kind + '/' + validated;
+}
+
+function assetTarget(kind: BusinessAssetKind, relative: string): string {
+  return assertReferenceableTarget(rawAssetTarget(kind, relative));
 }
 
 export function targetPath(operation: BusinessOperation): string {
@@ -258,8 +360,17 @@ export function targetPath(operation: BusinessOperation): string {
     case 'edit_config':
       return 'game/config.txt';
     case 'import_asset':
+    case 'replace_asset':
       return assetTarget(operation.kind, operation.path);
+    case 'delete_asset':
+      return assertWritePath(rawAssetTarget(operation.kind, operation.path), 'delete');
   }
+}
+
+function isPureAssetOperation(operation: BusinessOperation): boolean {
+  return operation.type === 'import_asset'
+    || operation.type === 'replace_asset'
+    || operation.type === 'delete_asset';
 }
 
 function orderedOperations(operations: BusinessOperation[]): BusinessOperation[] {
@@ -341,17 +452,53 @@ export class BusinessWriteService {
   async plan(
     projectId: string,
     sessionId: string | undefined,
-    operations: BusinessOperation[]
-  ): Promise<BusinessReview> {
+    operations: BusinessOperation[],
+    responseMode?: 'full'
+  ): Promise<BusinessReview>;
+  async plan(
+    projectId: string,
+    sessionId: string | undefined,
+    operations: BusinessOperation[],
+    responseMode: 'compact'
+  ): Promise<BusinessCompactReview>;
+  async plan(
+    projectId: string,
+    sessionId: string | undefined,
+    operations: BusinessOperation[],
+    responseMode: BusinessResponseMode
+  ): Promise<BusinessReview | BusinessCompactReview>;
+  async plan(
+    projectId: string,
+    sessionId: string | undefined,
+    operations: BusinessOperation[],
+    responseMode: BusinessResponseMode = 'full'
+  ): Promise<BusinessReview | BusinessCompactReview> {
     if (typeof projectId !== 'string' || projectId === '') {
       invalidArgument('projectId must be a non-empty string.');
     }
     if (sessionId !== undefined && (typeof sessionId !== 'string' || sessionId === '')) {
       invalidArgument('sessionId must be a non-empty string when provided.');
     }
+    if (responseMode !== 'full' && responseMode !== 'compact') {
+      invalidArgument('responseMode must be "full" or "compact".');
+    }
+    if (!Array.isArray(operations) || operations.length < 1) {
+      invalidArgument('Business operations are invalid.');
+    }
+    const maxOperations = operations.every((op) => (
+      typeof op === 'object'
+      && op !== null
+      && 'type' in op
+      && (op.type === 'import_asset' || op.type === 'replace_asset' || op.type === 'delete_asset')
+    ))
+      ? ASSET_BATCH_LIMITS.maxFiles
+      : WRITE_LIMITS.maxFiles;
+    if (operations.length > maxOperations) {
+      throw new AppError('LIMIT_EXCEEDED', `A batch may contain at most ${maxOperations} operations.`);
+    }
     const parsed = businessOperationSchema.array()
       .min(1)
-      .max(WRITE_LIMITS.maxFiles)
+      .max(maxOperations)
       .safeParse(operations);
     if (!parsed.success) {
       invalidArgument('Business operations are invalid.');
@@ -360,23 +507,38 @@ export class BusinessWriteService {
     const project = getProject(this.config, projectId);
     await assertProjectLayout(project);
     const normalized = orderedOperations(parsed.data as BusinessOperation[]);
-    const plannedTargets = new Set(
+    const isPureAssetBatch = normalized.every(isPureAssetOperation);
+    const createdTargets = new Set(
       normalized
         .filter((operation) => (
           operation.type === 'create_scene' || operation.type === 'import_asset'
         ))
         .map((operation) => casefold(targetPath(operation)))
     );
-    const plannedExists = (relative: string): Promise<boolean> => (
-      plannedTargets.has(casefold(relative))
-        ? Promise.resolve(true)
-        : projectFileExists(project, relative)
+    const deletedTargets = new Set(
+      normalized
+        .filter((operation) => operation.type === 'delete_asset')
+        .map((operation) => casefold(targetPath(operation)))
     );
+    const plannedExists = (relative: string): Promise<boolean> => {
+      const folded = casefold(relative);
+      if (deletedTargets.has(folded)) {
+        return Promise.resolve(false);
+      }
+      if (createdTargets.has(folded)) {
+        return Promise.resolve(true);
+      }
+      return projectFileExists(project, relative);
+    };
     const seenTargets = new Set<string>();
     const changes: CoordinatorChange[] = [];
     const sourceRevisions: SourceRevision[] = [];
     const reviewOperations: BusinessReviewOperation[] = [];
     const diagnostics: BusinessReviewDiagnostic[] = [];
+    const virtualFiles = new Map<string, string>();
+    const deleteEntries: Array<{ path: string; kind: BusinessAssetKind }> = [];
+    const replacedFigureManifests: string[] = [];
+    let blocked = false;
     let totalBytes = 0;
     let streamedBytes = 0;
 
@@ -389,6 +551,7 @@ export class BusinessWriteService {
       seenTargets.add(identity);
 
       if (operation.type === 'import_asset') {
+        assertWritePath(path, 'create');
         const sourcePath = validateRelativePath(operation.sourcePath);
         if (sourcePath === '') {
           invalidArgument('Asset source paths must be non-empty relative paths.');
@@ -403,16 +566,25 @@ export class BusinessWriteService {
           revision: description.revision,
           rootKey: description.rootKey,
         };
-        if (description.bytes > WRITE_LIMITS.maxFileBytes) {
-          if (!supportsOrdinaryAssetStreaming(path)) {
-            throw new AppError('FILE_TOO_LARGE', 'Figure JSON exceeds the 1 MiB limit for ordinary imports.');
-          }
+        const streamable = supportsOrdinaryAssetStreaming(path);
+        if (description.bytes > WRITE_LIMITS.maxFileBytes && !streamable) {
+          throw new AppError('FILE_TOO_LARGE', 'Figure JSON exceeds the 1 MiB limit for ordinary imports.');
+        }
+        if (description.bytes > LARGE_ASSET_LIMITS.maxFileBytes) {
+          throw new AppError('FILE_TOO_LARGE', 'An asset exceeds the 100 MiB size limit.');
+        }
+        if (description.bytes > WRITE_LIMITS.maxFileBytes || (isPureAssetBatch && streamable)) {
           streamedBytes += description.bytes;
           if (streamedBytes > LARGE_ASSET_LIMITS.maxBatchBytes) {
             throw new AppError('LIMIT_EXCEEDED', 'Large assets exceed the streaming batch limit.');
           }
           await assertCreateTargetAbsent(project.root, path);
-          changes.push({ path, expectedRevision: null, source: { ...sourceIdentity, bytes: description.bytes } });
+          changes.push({
+            path,
+            expectedRevision: null,
+            action: 'create',
+            source: { ...sourceIdentity, bytes: description.bytes }
+          });
         } else {
           const source = await readSource(this.config, operation.sourceId, sourcePath);
           if (source.revision !== description.revision || source.rootKey !== description.rootKey) {
@@ -440,6 +612,115 @@ export class BusinessWriteService {
         continue;
       }
 
+      if (operation.type === 'replace_asset') {
+        assertWritePath(path, 'replace');
+        assertReferenceableTarget(path);
+        const sourcePath = validateRelativePath(operation.sourcePath);
+        if (sourcePath === '') {
+          invalidArgument('Asset source paths must be non-empty relative paths.');
+        }
+        const description = await describeAssetSource(this.config, operation.sourceId, sourcePath);
+        if (description.revision !== operation.expectedSourceRevision) {
+          throw new AppError('SOURCE_CHANGED', 'An asset source changed after it was reviewed.');
+        }
+        const streamable = supportsOrdinaryAssetStreaming(path);
+        const maxCurrentBytes = streamable ? LARGE_ASSET_LIMITS.maxFileBytes : WRITE_LIMITS.maxFileBytes;
+        const current = await targetRevisionAndIdentity(project.root, path, maxCurrentBytes);
+        if (current === null || current.revision !== operation.expectedTargetRevision) {
+          throw new AppError('REVISION_CONFLICT', 'The asset revision no longer matches.');
+        }
+        if (description.revision === current.revision) {
+          diagnostics.push({
+            path,
+            code: 'NOOP_IDENTICAL_CONTENT',
+            severity: 'info',
+            message: 'The replacement source has identical content to the existing asset.'
+          });
+          reviewOperations.push({
+            type: operation.type,
+            path,
+            beforeRevision: current.revision,
+            afterRevision: current.revision,
+            bytes: description.bytes,
+            noOp: true,
+            kind: operation.kind,
+            sourceId: operation.sourceId,
+            sourcePath,
+            sourceRevision: description.revision
+          });
+          continue;
+        }
+        const sourceIdentity: SourceRevision = {
+          sourceId: operation.sourceId,
+          path: sourcePath,
+          revision: description.revision,
+          rootKey: description.rootKey,
+        };
+        if (description.bytes > WRITE_LIMITS.maxFileBytes && !streamable) {
+          throw new AppError('FILE_TOO_LARGE', 'Figure JSON exceeds the 1 MiB limit for ordinary imports.');
+        }
+        if (/^game\/figure\/.+\.json$/i.test(path)) {
+          replacedFigureManifests.push(path);
+        }
+        if (description.bytes > LARGE_ASSET_LIMITS.maxFileBytes) {
+          throw new AppError('FILE_TOO_LARGE', 'An asset exceeds the 100 MiB size limit.');
+        }
+        if (description.bytes > WRITE_LIMITS.maxFileBytes || (isPureAssetBatch && streamable)) {
+          streamedBytes += description.bytes;
+          if (streamedBytes > LARGE_ASSET_LIMITS.maxBatchBytes) {
+            throw new AppError('LIMIT_EXCEEDED', 'Large assets exceed the streaming batch limit.');
+          }
+          changes.push({
+            path,
+            expectedRevision: current.revision,
+            action: 'replace',
+            source: { ...sourceIdentity, bytes: description.bytes }
+          });
+        } else {
+          const source = await readSource(this.config, operation.sourceId, sourcePath);
+          if (source.revision !== description.revision || source.rootKey !== description.rootKey) {
+            throw new AppError('SOURCE_CHANGED', 'An asset source changed after it was reviewed.');
+          }
+          totalBytes += source.bytes.byteLength;
+          changes.push({ path, expectedRevision: current.revision, bytes: source.bytes });
+          sourceRevisions.push(sourceIdentity);
+        }
+        reviewOperations.push({
+          type: operation.type,
+          path,
+          beforeRevision: current.revision,
+          afterRevision: description.revision,
+          bytes: description.bytes,
+          kind: operation.kind,
+          sourceId: operation.sourceId,
+          sourcePath,
+          sourceRevision: description.revision
+        });
+        continue;
+      }
+
+      if (operation.type === 'delete_asset') {
+        assertWritePath(path, 'delete');
+        const maxCurrentBytes = supportsOrdinaryAssetStreaming(path)
+          ? LARGE_ASSET_LIMITS.maxFileBytes
+          : WRITE_LIMITS.maxFileBytes;
+        const current = await targetRevisionAndIdentity(project.root, path, maxCurrentBytes);
+        if (current === null || current.revision !== operation.expectedRevision) {
+          throw new AppError('REVISION_CONFLICT', 'The asset revision no longer matches.');
+        }
+        changes.push({ path, expectedRevision: operation.expectedRevision, action: 'delete' });
+        deleteEntries.push({ path, kind: operation.kind });
+        reviewOperations.push({
+          type: operation.type,
+          path,
+          beforeRevision: current.revision,
+          afterRevision: null,
+          bytes: current.bytes,
+          kind: operation.kind
+        });
+        continue;
+      }
+
       if (operation.type === 'create_scene') {
         const current = await snapshotTarget(project.root, path);
         if (current.revision !== null) {
@@ -448,6 +729,7 @@ export class BusinessWriteService {
         const bytes = createScene(operation.text);
         totalBytes += bytes.byteLength;
         changes.push({ path, expectedRevision: null, bytes });
+        virtualFiles.set(path, operation.text);
         const analysis = await analyzeScene(
           operation.text,
           operation.path,
@@ -472,10 +754,44 @@ export class BusinessWriteService {
           throw new AppError('REVISION_CONFLICT', 'The scene revision no longer matches.');
         }
         const beforeText = decodeText(current.bytes as Buffer);
-        const bytes = applySceneEdits(current.bytes as Buffer, operation.edits);
+        let edited: ReturnType<typeof applySceneOperationEdits>;
+        try {
+          edited = applySceneOperationEdits(current.bytes as Buffer, {
+            edits: operation.edits,
+            replaceEdits: operation.replaceEdits,
+            lineEdits: operation.lineEdits
+          });
+        } catch (error) {
+          if (error instanceof AppError
+            && (error.code === 'EDIT_TARGET_NOT_FOUND'
+              || error.code === 'EDIT_TARGET_AMBIGUOUS'
+              || error.code === 'EDIT_OVERLAP')) {
+            blocked = true;
+            diagnostics.push({
+              path,
+              code: error.code,
+              severity: 'error',
+              message: error.message
+            });
+            virtualFiles.set(path, beforeText);
+            const review: BusinessReviewOperation = {
+              type: operation.type,
+              path,
+              beforeRevision: current.revision,
+              afterRevision: current.revision,
+              bytes: (current.bytes as Buffer).byteLength
+            };
+            addReviewText(review, beforeText, beforeText);
+            reviewOperations.push(review);
+            continue;
+          }
+          throw error;
+        }
+        const bytes = edited.bytes;
         const afterText = decodeText(bytes);
         totalBytes += bytes.byteLength;
         changes.push({ path, expectedRevision: current.revision, bytes });
+        virtualFiles.set(path, afterText);
         const analysis = await analyzeScene(
           afterText,
           operation.path,
@@ -503,6 +819,7 @@ export class BusinessWriteService {
       const afterText = decodeText(bytes);
       totalBytes += bytes.byteLength;
       changes.push({ path, expectedRevision: current.revision, bytes });
+      virtualFiles.set(path, afterText);
       diagnostics.push(...reviewDiagnostics(path, parseGameConfig(afterText).diagnostics));
       const review: BusinessReviewOperation = {
         type: operation.type,
@@ -524,17 +841,60 @@ export class BusinessWriteService {
       }
     }
 
-    if (sessionId !== undefined) {
+    if (deleteEntries.length > 0) {
+      if (replacedFigureManifests.length > 0) {
+        blocked = true;
+        for (const entry of deleteEntries) {
+          diagnostics.push({
+            path: entry.path,
+            code: 'ASSET_REFERENCE_CHECK_INCOMPLETE',
+            severity: 'error',
+            message: `Cannot delete assets in the same batch that replaces figure manifest(s): ${replacedFigureManifests.slice(0, 3).join(', ')}. Apply the manifest replacement first.`
+          });
+        }
+      } else {
+        const deletedPaths = new Set(deleteEntries.map((entry) => entry.path));
+        const refs = await collectProjectReferences(project, { virtualFiles, deletedPaths });
+        for (const entry of deleteEntries) {
+          const hit = isPathReferenced(refs, entry.path);
+          if (hit.referenced) {
+            blocked = true;
+            diagnostics.push({
+              path: entry.path,
+              code: 'ASSET_STILL_REFERENCED',
+              severity: 'error',
+              message: `Asset is still referenced by: ${hit.sources.slice(0, 5).join(', ')}.`
+            });
+          } else if (!refs.coverage.complete) {
+            blocked = true;
+            diagnostics.push({
+              path: entry.path,
+              code: 'ASSET_REFERENCE_CHECK_INCOMPLETE',
+              severity: 'error',
+              message: `Reference check is incomplete (${refs.coverage.incompleteReasons.slice(0, 3).join(', ')}).`
+            });
+          } else if (refs.coverage.dynamicKinds.includes(entry.kind)) {
+            diagnostics.push({
+              path: entry.path,
+              code: 'ASSET_DYNAMIC_REFERENCE_PRESENT',
+              severity: 'warning',
+              message: `Dynamic references exist for kind "${entry.kind}"; verify manually before deleting.`
+            });
+          }
+        }
+      }
+    }
+
+    const allNoOp = changes.length === 0 && reviewOperations.every((op) => op.noOp);
+
+    let plan: WritePlan | null = null;
+    if (!blocked && !allNoOp && sessionId !== undefined) {
       this.coordinator.sessions.require(
         sessionId,
         this.ownerId,
         projectId,
-        changes.map((change) => change.path)
+        reviewOperations.map((op) => op.path)
       );
-    }
-
-    let plan: WritePlan | null = null;
-    if (sessionId !== undefined) {
       plan = await this.coordinator.plan(
         this.ownerId,
         sessionId,
@@ -545,12 +905,52 @@ export class BusinessWriteService {
       );
     }
 
+    const committable = !blocked && !allNoOp && sessionId !== undefined;
+    if (responseMode === 'compact') {
+      const byType: Record<string, number> = {};
+      let totalReviewBytes = 0;
+      for (const op of reviewOperations) {
+        byType[op.type] = (byType[op.type] ?? 0) + 1;
+        totalReviewBytes += op.bytes;
+      }
+      const diagnosticCounts = { error: 0, warning: 0, info: 0 };
+      for (const diagnostic of diagnostics) {
+        diagnosticCounts[diagnostic.severity] += 1;
+      }
+      const nonInfoDiagnostics = diagnostics.filter((diagnostic) => diagnostic.severity !== 'info');
+      const boundedCompactDiagnostics = nonInfoDiagnostics.slice(0, REVIEW_DIAGNOSTIC_LIMIT);
+      return {
+        committable,
+        planId: plan?.id ?? null,
+        projectId,
+        sessionId: sessionId ?? null,
+        ...(allNoOp ? { noOp: true } : {}),
+        responseMode: 'compact',
+        summary: {
+          totalOps: reviewOperations.length,
+          byType,
+          totalBytes: totalReviewBytes,
+          diagnosticCounts
+        },
+        operations: reviewOperations.map((op) => ({
+          type: op.type,
+          path: op.path,
+          afterRevision: op.afterRevision,
+          bytes: op.bytes,
+          ...(op.noOp ? { noOp: true } : {})
+        })),
+        diagnostics: boundedCompactDiagnostics,
+        diagnosticsTruncated: nonInfoDiagnostics.length > boundedCompactDiagnostics.length
+      };
+    }
+
     const boundedDiagnostics = diagnostics.slice(0, REVIEW_DIAGNOSTIC_LIMIT);
     return {
-      committable: sessionId !== undefined,
+      committable,
       planId: plan?.id ?? null,
       projectId,
       sessionId: sessionId ?? null,
+      ...(allNoOp ? { noOp: true } : {}),
       operations: reviewOperations,
       diagnostics: boundedDiagnostics,
       diagnosticsTruncated: diagnostics.length > boundedDiagnostics.length
