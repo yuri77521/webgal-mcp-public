@@ -56,9 +56,11 @@ export function comparePages(before: Observed[], after: Observed[]) {
     if (f.code !== 'SPEAKER_MISMATCH' && prior.speaker !== page.speaker) return true;
     if (!f.ids.length) return false;
     if (page.issues.includes('FIGURES_UNVERIFIED')) return true;
-    // A missing actor provides no evidence that their costume or position was fixed.
-    return f.code !== 'VISIBILITY_MISMATCH' && page.stage.failures.some(issue =>
-      issue.code === 'VISIBILITY_MISMATCH' && issue.ids.some(id => f.ids.includes(id)));
+    // A missing or unrendered actor provides no evidence that their costume, kind, or position was fixed.
+    return page.stage.failures.some(issue =>
+      ((f.code !== 'VISIBILITY_MISMATCH' && issue.code === 'VISIBILITY_MISMATCH') ||
+       (f.code !== 'LIVE2D_NOT_RENDERED' && issue.code === 'LIVE2D_NOT_RENDERED')) &&
+      issue.ids.some(id => f.ids.includes(id)));
   });
   const comparable = old.filter(f => !has(unverified, f));
   return {

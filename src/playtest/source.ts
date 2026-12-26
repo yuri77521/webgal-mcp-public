@@ -11,7 +11,7 @@ type Location = { path: string; revision: string; line: number; endLine: number;
 export class PlaybackSources {
   private readonly revisions = new Map<string, string>();
   private readonly byText = new Map<string, Location[]>();
-  private readonly opening: { text: string; line: number; transitionMs: number }[] = [];
+  private readonly opening: { text: string; line: number; transitionMs: number; live2d: boolean }[] = [];
   private total = 0;
   private incomplete = false;
 
@@ -30,6 +30,7 @@ export class PlaybackSources {
       const text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
       let cues: Cue[] = [];
       let transitionMs = 0;
+      let live2d = false;
       let linear = path === 'start.txt';
       for (const item of playbackLines(text, path)) {
         const { line, endLine, command, id } = item;
@@ -37,7 +38,7 @@ export class PlaybackSources {
           linear = false;
         }
         if (command === 'say') {
-          if (linear) this.opening.push({ text: item.text, line, transitionMs });
+          if (linear) this.opening.push({ text: item.text, line, transitionMs, live2d });
           transitionMs = 0;
           const entries = this.byText.get(item.text) ?? [];
           if (entries.length < 5) entries.push({ path, revision, line, endLine, cues });
@@ -45,6 +46,11 @@ export class PlaybackSources {
           cues = [];
         } else if (['changeFigure', 'changeFigureDiff', 'setTransform', 'changeBg'].includes(command)) {
           transitionMs = Math.max(transitionMs, item.transitionMs);
+          if (linear && command === 'changeFigure' &&
+              /\.model3?\.json(?:[?#]|$)/i.test(item.text) &&
+              !/[?&]type=spine(?:&|#|$)/i.test(item.text)) {
+            live2d = true;
+          }
           cues.push({ line, endLine, command, id: typeof id === 'string' ? id.slice(0, 128) : undefined });
           if (cues.length > 12) cues.shift();
         } else if (['jumpLabel', 'label', 'changeScene', 'callScene', 'choose'].includes(command)) {
@@ -59,6 +65,13 @@ export class PlaybackSources {
     const cue = this.opening[previous.length];
     return cue?.text === text && previous.every((value, i) => this.opening[i]?.text === value)
       ? cue.transitionMs : 0;
+  }
+
+  // Only report Live2D usage from the verified linear opening prefix.
+  hasLive2dOnOpening(text: string, previous: string[]): boolean {
+    const cue = this.opening[previous.length];
+    return !this.incomplete && !!cue?.live2d && cue.text === text &&
+      previous.every((value, i) => this.opening[i]?.text === value);
   }
 
   locate(text: string, previous: string[] = []) {

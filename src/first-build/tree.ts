@@ -11,9 +11,22 @@ export interface TreeEntry {
 }
 export type Tree = Map<string, TreeEntry>;
 
-export function within(root: string, target: string): boolean {
-  const relative = path.relative(root, target);
-  return relative === '' || (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative));
+export function normalizeExtendedPath(value: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform !== 'win32') return value;
+  if (value.startsWith('\\\\?\\UNC\\') || value.startsWith('\\\\?\\unc\\')) {
+    return '\\\\' + value.slice('\\\\?\\UNC\\'.length);
+  }
+  if (value.startsWith('\\\\?\\')) {
+    return value.slice('\\\\?\\'.length);
+  }
+  return value;
+}
+
+export function within(root: string, target: string, platform: NodeJS.Platform = process.platform): boolean {
+  const pathApi = platform === 'win32' ? path.win32 : path;
+  const relative = pathApi.relative(normalizeExtendedPath(root, platform), normalizeExtendedPath(target, platform));
+  const comparable = platform === 'win32' ? relative.toLowerCase() : relative;
+  return comparable === '' || (comparable !== '..' && !comparable.startsWith('..' + pathApi.sep) && !pathApi.isAbsolute(relative));
 }
 
 function identity(stat: BigIntStats): string {
@@ -67,7 +80,12 @@ export async function captureTree(root: string, allowSourceHardlinks = false): P
   return tree;
 }
 
-export function treeDifference(before: Tree, after: Tree, updates = new Map<string, string>()): string | undefined {
+export function treeDifference(
+  before: Tree,
+  after: Tree,
+  updates = new Map<string, string>(),
+  allowedNewDirs?: ReadonlySet<string>,
+): string | undefined {
   for (const [name, old] of before) {
     const current = after.get(name);
     if (updates.has(name)) {
@@ -77,7 +95,12 @@ export function treeDifference(before: Tree, after: Tree, updates = new Map<stri
     }
   }
   for (const [name, current] of after) {
-    if (!before.has(name) && (current.revision === null || current.revision !== updates.get(name))) return name;
+    if (before.has(name)) continue;
+    if (current.revision === null) {
+      if (!allowedNewDirs?.has(name)) return name;
+      continue;
+    }
+    if (current.revision !== updates.get(name)) return name;
   }
   for (const name of updates.keys()) {
     if (!after.has(name)) return name;

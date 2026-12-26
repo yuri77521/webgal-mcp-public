@@ -88,7 +88,7 @@ interface ImportFile {
   bytes: number;
   revision: string;
 }
-interface ImportReview {
+export interface ImportReview {
   projectId: string;
   mode: 'bundle' | 'curated';
   modelTargetPath: string | null;
@@ -102,6 +102,7 @@ interface ImportReview {
   totalBytes: number;
   blockingIssues: BlockingIssue[];
   bundleRevision: string | null;
+  modelRevision: string | null;
   motions: MotionMapping[];
   expressions: ExpressionMapping[];
   gameEntry?: GameEntryReview;
@@ -230,6 +231,7 @@ async function legacyBundle(
   const files: SourceChange[] = [];
   let totalBytes = 0;
   let bundleRevision: string | null = null;
+  let modelRevision: string | null = null;
   if (!blockingIssues.length) {
     for (const relative of relativePaths) {
       let targetPath: string | undefined;
@@ -262,6 +264,12 @@ async function legacyBundle(
           throw new AppError('TARGET_EXISTS', 'Choose a new model directory for a bundle import.');
         }
         bundleRevision = createHash('sha256').update(JSON.stringify([input.projectId, model, files])).digest('hex');
+        modelRevision = createHash('sha256').update(JSON.stringify({
+          mode: 'bundle',
+          rootPath: location.rootPath ?? '',
+          model,
+          files,
+        })).digest('hex');
       } catch (error) {
         addError(blockingIssues, error, error instanceof AppError && error.code === 'TARGET_EXISTS' ? directory : undefined);
       }
@@ -283,6 +291,7 @@ async function legacyBundle(
     totalBytes,
     blockingIssues,
     bundleRevision: blockingIssues.length ? null : bundleRevision,
+    modelRevision: blockingIssues.length ? null : modelRevision,
     motions: [],
     expressions: [],
     batch: {
@@ -401,6 +410,7 @@ async function curatedImport(
       totalBytes: 0,
       blockingIssues,
       bundleRevision: null,
+      modelRevision: null,
       motions: [],
       expressions: [],
       batch: { index: 0, total: 0, entryIncluded: false, nextBatchIndex: null },
@@ -581,6 +591,7 @@ async function curatedImport(
       totalBytes: 0,
       blockingIssues,
       bundleRevision: null,
+      modelRevision: null,
       motions: manifest.motions,
       expressions: manifest.expressions,
       gameEntry,
@@ -598,6 +609,8 @@ async function curatedImport(
   sortChanges(logicalChanges);
   sortChanges(changes);
   const batches = splitOperations(logicalChanges);
+  const sortedTargetReferences = [...targetReferences.values()]
+    .sort((left, right) => left.path.localeCompare(right.path));
   const bundleRevision = createHash('sha256').update(JSON.stringify({
     projectId: input.projectId,
     sourceId: input.sourceId,
@@ -608,6 +621,21 @@ async function curatedImport(
     targetModelPath,
     targetRevision,
     targetReferences: [...targetReferences.values()],
+    sourcePaths,
+    motions: manifest.motions,
+    expressions: manifest.expressions,
+    manifestRevision,
+  })).digest('hex');
+  const modelRevision = createHash('sha256').update(JSON.stringify({
+    mode: 'curated',
+    sourceId: input.sourceId,
+    sourceModelPath: input.modelPath,
+    sourceRootPath: rootPath,
+    sourceRevision: report.revision,
+    files: plannedSources,
+    targetModelPath,
+    targetRevision,
+    targetReferences: sortedTargetReferences,
     sourcePaths,
     motions: manifest.motions,
     expressions: manifest.expressions,
@@ -700,6 +728,7 @@ async function curatedImport(
     totalBytes: selected.reduce((total, change) => total + operationBytes(change), 0),
     blockingIssues,
     bundleRevision: blockingIssues.length ? null : bundleRevision,
+    modelRevision: blockingIssues.length ? null : modelRevision,
     motions: manifest.motions,
     expressions: manifest.expressions,
     gameEntry,

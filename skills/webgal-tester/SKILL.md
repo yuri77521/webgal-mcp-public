@@ -17,7 +17,8 @@ description: Check saved WebGAL projects or isolated first-build previews in loc
 
 ## 演出与复验
 
-- 可为每页指定 `black: false`、`figures: [{"id":"lin","asset":"school/normal.png","x":0.2}]`。x 是立绘中心占舞台宽度的比例。角色退场用 `{"id":"lin","visible":false}`。只填写事先认可的条件。
+- 可为每页指定 `black: false`、`figures: [{"id":"lin","asset":"school/normal.png","x":0.2}]`，Live2D 立绘可加 `"kind":"live2d"` 与 `.model3.json`/`.model.json` 路径。x 是立绘中心占舞台宽度的比例。角色退场用 `{"id":"lin","visible":false}`。只填写事先认可的条件。
+- Live2D 场景缺失 `lib/live2d.min.js` 或 `lib/live2dcubismcore.min.js` 时会报 `LIVE2D_SDK_MISSING`，容器未渲染出模型会报 `LIVE2D_NOT_RENDERED`。背景稳定性检查会遮罩已渲染 Live2D 包围框以容忍待机呼吸动画；若 Live2D 覆盖超过 90% 上半舞台，会记入 `LIVE2D_BG_UNVERIFIED` 供人工确认。WebGAL 4.6.7 未通过 `window.PIXIapp` 暴露当前 `motion`/`expression`，动作与表情仍需结合静态 `scene_validate` 与截图人工复核。
 - 即使 ok 为真，也要查看 reviewPages 和对应截图。stage.figures 为 null 表示没有可核实的立绘数据。包围框重叠只提示可能遮挡，素材变化可能只是换表情。黑屏采样不覆盖两页之间的转场。
 - 用 pages 中的 source 定位已加载场景，核对工程、路线、保存版和前后文。只有 unique、带 linear-prefix 证据且复核一致时，才把该页 source 交给 [Editor](../webgal-editor/SKILL.md) 的 tester-draft。其余情况走手工定位。保留首次 JSON，不直接应用报告里的文字。
 - 经原流程确认并完成修改后，在同一工程的新预览上沿用原 `--expect`，加 `--recheck "<首次报告>"`。分别核对 resolved、remaining、added、unverified 和本次 events，复查异常页和相邻页。不得以停止播放或角色消失作为修复证据。

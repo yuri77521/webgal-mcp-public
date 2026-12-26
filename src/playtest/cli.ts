@@ -6,7 +6,10 @@ import { parseArgs } from 'node:util';
 import { allowed, checkFrame, expectations, MAX_PAGES, previewTarget, type Frame } from './checks.js';
 import { comparePages, expectationId, priorPages } from './recheck.js';
 import { PlaybackSources } from './source.js';
-import { checkStage, stagePixels, readFigures, sameFigures, samePixels, type Figure } from './stage.js';
+import {
+  checkStage, stagePixels, readFigures, sameFigures, samePixels, samePixelsMasked,
+  type Figure, type StagePixels,
+} from './stage.js';
 import { nextFrame, sample, start, transitionActive } from './browser.js';
 
 async function options(args: string[]) {
@@ -32,12 +35,35 @@ async function options(args: string[]) {
   return { target, count, expected, before, screenshots: values.screenshots };
 }
 
+const LIVE2D_CUBISM2_SDK = 'lib/live2d.min.js';
+const LIVE2D_CUBISM4_SDK = 'lib/live2dcubismcore.min.js';
+const LIVE2D_SDK_ASSETS = new Set([LIVE2D_CUBISM2_SDK, LIVE2D_CUBISM4_SDK]);
+
+type MissingSdkState = 'none' | 'indirect' | 'direct';
+
+function missingSdkStateFor(unloadedFigures: Figure[], missingSdks: Set<string>): MissingSdkState {
+  if (!missingSdks.size) return 'none';
+  if (missingSdks.has(LIVE2D_CUBISM2_SDK) && missingSdks.has(LIVE2D_CUBISM4_SDK)) return 'direct';
+  for (const f of unloadedFigures) {
+    const asset = f.asset ?? '';
+    if (/\.model3\.json(?:[?#]|$)/i.test(asset) && missingSdks.has(LIVE2D_CUBISM4_SDK)) return 'direct';
+    if (/\.model\.json(?:[?#]|$)/i.test(asset) && missingSdks.has(LIVE2D_CUBISM2_SDK)) return 'direct';
+  }
+  return 'indirect';
+}
+
 // Compare against the start of a quiet window, not just the preceding
 // sample. A slow cumulative fade can be invisible in any adjacent pair.
-async function settledStage(page: Page, frame: Frame, network: { active: () => boolean; epoch: number },
-  notBefore: () => number) {
-  const deadline = Date.now() + 5000;
-  let anchor: { epoch: number; time: number; rgb: Uint8Array; figures: Figure[] | null; black: boolean } | undefined;
+async function settledStage(
+  page: Page,
+  frame: Frame,
+  network: { active: () => boolean; epoch: number },
+  notBefore: () => number,
+  live2d: { missingSdkState: (unloaded: Figure[]) => MissingSdkState; confirm: () => void },
+) {
+  const startedAt = Date.now();
+  const deadline = startedAt + 5000;
+  let anchor: { epoch: number; time: number; pixels: StagePixels; figures: Figure[] | null; black: boolean } | undefined;
   while (Date.now() < deadline) {
     const epoch = network.epoch;
     if (network.active() || Date.now() < notBefore() || await page.evaluate(transitionActive)) {
@@ -57,15 +83,34 @@ async function settledStage(page: Page, frame: Frame, network: { active: () => b
       anchor = undefined;
       continue;
     }
-    const { rgb, dark } = stagePixels(shot);
-    const time = Date.now();
-    if (!anchor || anchor.epoch !== epoch || anchor.black !== (dark >= 0.98) ||
-        !sameFigures(anchor.figures, figures) || !samePixels(anchor.rgb, rgb)) {
-      if (time >= deadline) break;
-      anchor = { epoch, time, rgb, figures, black: dark >= 0.98 };
+    const pixels = stagePixels(shot);
+    const { dark } = pixels;
+    if (figures?.some(f => f.kind === 'live2d')) live2d.confirm();
+    const unloadedLive2d = figures?.filter(f => f.kind === 'live2d' && f.loaded === false) ?? [];
+    if (unloadedLive2d.length) {
+      const sdkState = live2d.missingSdkState(unloadedLive2d);
+      if (sdkState === 'direct' || (sdkState === 'indirect' && Date.now() - startedAt >= 1200)) {
+        return { figures, shot, dark, frame: state.frame, bgUnverified: false };
+      }
+      anchor = undefined;
       continue;
     }
-    if (time - anchor.time >= 450) return { figures, shot, dark, frame: state.frame };
+    const time = Date.now();
+    const hasLoadedLive2d = !!figures?.some(f => f.kind === 'live2d' && f.loaded !== false);
+    const pixelCheck = anchor
+      ? (hasLoadedLive2d
+          ? samePixelsMasked(anchor.pixels, pixels, anchor.figures, figures)
+          : { same: samePixels(anchor.pixels.rgb, pixels.rgb), bgUnverified: false })
+      : undefined;
+    if (!anchor || anchor.epoch !== epoch || anchor.black !== (dark >= 0.98) ||
+        !sameFigures(anchor.figures, figures) || !pixelCheck?.same) {
+      if (time >= deadline) break;
+      anchor = { epoch, time, pixels, figures, black: dark >= 0.98 };
+      continue;
+    }
+    if (time - anchor.time >= 450) {
+      return { figures, shot, dark, frame: state.frame, bgUnverified: pixelCheck.bgUnverified };
+    }
     if (time >= deadline) break;
   }
   return 'stage_unverified';
@@ -86,11 +131,22 @@ export async function playtest(args: string[]) {
   let stop = 'browser_unavailable';
   let folder: string | undefined;
   let dropped = 0;
+  let live2dConfirmed = false;
+  const missingLive2dSdk = new Set<string>();
+  const flushedLive2dSdk = new Set<string>();
   function record(code: string, asset?: string, status?: number, page = current) {
     const duplicate = events.find(e => e.page === page && e.code === code && e.asset === asset && e.status === status);
     if (duplicate) { duplicate.count++; return; }
     if (events.length >= 100) { dropped++; return; }
     events.push({ page, code, asset, status, count: 1 });
+  }
+  function flushLive2dSdk() {
+    live2dConfirmed = true;
+    for (const asset of missingLive2dSdk) {
+      if (flushedLive2dSdk.has(asset)) continue;
+      flushedLive2dSdk.add(asset);
+      record('LIVE2D_SDK_MISSING', asset, 404, 0);
+    }
   }
   const browser = await chromium.launch({ channel: 'chrome', chromiumSandbox: true,
     args: ['--mute-audio'], timeout: 15000 }).catch(() => undefined);
@@ -140,8 +196,12 @@ export async function playtest(args: string[]) {
         const url = new URL(response.url());
         if (!url.pathname.startsWith(target.pathname) || url.origin !== target.origin) return;
         const asset = url.pathname.slice(target.pathname.length, target.pathname.length + 256);
-        const optionalSdk = response.status() === 404 && ['lib/live2d.min.js', 'lib/live2dcubismcore.min.js'].includes(asset);
-        if (response.status() >= 400 && !optionalSdk) {
+        if (response.status() === 404 && LIVE2D_SDK_ASSETS.has(asset)) {
+          missingLive2dSdk.add(asset);
+          if (live2dConfirmed) flushLive2dSdk();
+          return;
+        }
+        if (response.status() >= 400) {
           record('HTTP_ERROR', asset, response.status(), pending.get(response.request()));
         }
       });
@@ -166,12 +226,32 @@ export async function playtest(args: string[]) {
             if (typeof frame === 'string') { stop = frame; break; }
             if (frame.text.length > 4096 || frame.speaker.length > 256) { stop = 'frame_too_large'; break; }
             const previous = pages.map(p => p.text);
-            const settled = await settledStage(page, frame, network,
-              () => pageStart + sources.transitionFor(frame.text, previous));
+            const expectedLive2d = !!expected?.[current - 1]?.figures?.some(
+              f => f.kind === 'live2d' || (f.kind === undefined && f.asset !== undefined && /\.json(?:[?#]|$)/i.test(f.asset)),
+            );
+            if (expectedLive2d || sources.hasLive2dOnOpening(frame.text, previous)) {
+              flushLive2dSdk();
+            }
+            const settled = await settledStage(
+              page,
+              frame,
+              network,
+              () => pageStart + sources.transitionFor(frame.text, previous),
+              {
+                missingSdkState: unloaded => missingSdkStateFor(unloaded, missingLive2dSdk),
+                confirm: flushLive2dSdk,
+              },
+            );
             if (typeof settled === 'string') { stop = settled; break; }
             if (folder) await writeFile(path.join(folder, current + '.png'), settled.shot);
             const issues = checkFrame(settled.frame, expected?.[current - 1]);
-            const stage = checkStage(settled.figures, pages.at(-1)?.stage.figures ?? null, settled.dark, expected?.[current - 1]);
+            const stage = checkStage(
+              settled.figures,
+              pages.at(-1)?.stage.figures ?? null,
+              settled.dark,
+              expected?.[current - 1],
+              { bgUnverified: settled.bgUnverified },
+            );
             issues.push(...stage.failures.map(failure => failure.code));
             pages.push({ page: current, ...settled.frame, issues, stage });
             if (current === count) { stop = 'limit'; break; }

@@ -3,16 +3,28 @@ import { cp, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { BusinessWriteService, targetPath, type BusinessApplyResult, type BusinessAssetKind, type BusinessOperation } from '../changes/business.js';
 import { WriteCoordinator, type CoordinatorOptions } from '../changes/coordinator.js';
-import { assertWritePath } from '../changes/targets.js';
-import { WRITE_LIMITS } from '../changes/types.js';
+import { assertWritePath, checkedModelDirectory } from '../changes/targets.js';
+import { WRITE_LIMITS, type ModelBundle, type WritePlan } from '../changes/types.js';
 import { AppError, publicError } from '../errors.js';
 import { validateRelativePath } from '../filesystem.js';
+import { planLive2dImport, type ImportReview } from '../live2d/import.js';
+import type { ExpressionImportSelection, MotionImportSelection } from '../live2d/import-selection.js';
 import { ReadService } from '../service.js';
+import { normalizeTerreUrl } from '../terre.js';
 import type { AppConfig, FirstBuildConfig } from '../types.js';
 import { assertIsolatedRoot, TEMPLATE_FILES } from './requirements.js';
 import { openPreview, type LocalPreview } from './preview.js';
 import { inspectArchivedBuild } from './archive.js';
-import { captureTree, sameContents, treeDifference, type Tree } from './tree.js';
+import {
+  assertCleanSnapshot,
+  buildConfigSnippet,
+  copySnapshotToTarget,
+  resolveAllowedTerreRoot,
+  runOptionalTerreCheck,
+  validateGameDir,
+  type HandoffReceipt,
+} from './handoff.js';
+import { captureTree, sameContents, treeDifference, within, type Tree } from './tree.js';
 
 export interface FirstBuildAsset {
   kind: BusinessAssetKind;
@@ -22,17 +34,77 @@ export interface FirstBuildAsset {
   expectedSourceRevision: string;
 }
 
+export interface FirstBuildLive2dModel {
+  sourceId: string;
+  modelPath: string;
+  rootPath: string;
+  targetDirectory: string;
+  mode?: 'curated' | 'bundle';
+  expectedModelRevision: string;
+  motions?: MotionImportSelection[];
+  expressions?: ExpressionImportSelection[];
+  extraPaths?: string[];
+}
+
 export interface FirstBuildScope {
   storyRevision: string;
   scenes: string[];
   assets: FirstBuildAsset[];
   configKeys: string[];
+  live2dModels?: FirstBuildLive2dModel[];
+}
+
+export interface FirstBuildHandoffInput {
+  runId: string;
+  snapshotId: string;
+  terreGamesRoot: string;
+  gameDir: string;
+  statement: string;
+  terreUrl?: string;
+  verifyTerre?: boolean;
+  projectId?: string;
+  projectName?: string;
+}
+
+export interface FirstBuildLive2dImportInput {
+  runId: string;
+  storyRevision: string;
+  idempotencyKey: string;
+  sourceId: string;
+  modelPath: string;
+  rootPath: string;
+  targetDirectory: string;
+  mode?: 'curated' | 'bundle';
+  expectedModelRevision: string;
+  motions?: MotionImportSelection[];
+  expressions?: ExpressionImportSelection[];
+  extraPaths?: string[];
+  batchIndex?: number;
+  previousPlanId?: string;
+}
+
+interface Live2dReceiptMeta {
+  modelTargetPath: string | null;
+  modelRevision: string | null;
+  batch: ImportReview['batch'];
+  motions: ImportReview['motions'];
+  expressions: ImportReview['expressions'];
 }
 
 interface Receipt {
   digest: string;
   planId: string;
   outcome?: BusinessApplyResult;
+  live2d?: Live2dReceiptMeta;
+}
+
+interface Live2dTrackState {
+  model: FirstBuildLive2dModel;
+  directory: string;
+  modelTargetPath?: string;
+  entryIncluded: boolean;
+  appliedFiles: Map<string, string>;
+  planIds: Set<string>;
 }
 
 interface BuildPreview extends LocalPreview {
@@ -46,6 +118,7 @@ interface Build {
   id: string;
   directory: string;
   project: string;
+  runConfig: AppConfig;
   scope: FirstBuildScope;
   statement: string;
   expiresAt: number;
@@ -54,7 +127,9 @@ interface Build {
   busy: boolean;
   baseline: Tree;
   requiredTargets: Map<string, string | null>;
+  live2dState: Map<string, Live2dTrackState>;
   receipts: Map<string, Receipt>;
+  handoffs: HandoffReceipt[];
   coordinator: WriteCoordinator;
   writer: BusinessWriteService;
   reader: ReadService;
@@ -62,6 +137,7 @@ interface Build {
 }
 
 const ttlMs = 4 * 60 * 60 * 1000;
+const REVISION_PATTERN = /^[a-f0-9]{64}$/;
 
 function confirmation(message: string): never {
   throw new AppError('FIRST_BUILD_CONFIRMATION_REQUIRED', message + ' 已暂停自动写入。请向用户说明情况并等待新的明确决定。');
@@ -78,6 +154,59 @@ function importOperation(asset: FirstBuildAsset): BusinessOperation {
 function approvedAsset(expected: FirstBuildAsset | undefined, operation: FirstBuildAsset): boolean {
   return expected?.sourceId === operation.sourceId && expected.sourcePath === operation.sourcePath &&
     expected.expectedSourceRevision === operation.expectedSourceRevision && expected.kind === operation.kind;
+}
+
+function normalizeMotions(motions?: MotionImportSelection[]): Array<{ name: string; memberIndex?: number; outputName?: string }> {
+  return (motions ?? []).map(item => ({
+    name: item.name,
+    ...(item.memberIndex !== undefined ? { memberIndex: item.memberIndex } : {}),
+    ...(item.outputName !== undefined ? { outputName: item.outputName } : {}),
+  }));
+}
+
+function normalizeExpressions(expressions?: ExpressionImportSelection[]): Array<{ name: string; file?: string }> {
+  return (expressions ?? []).map(item => ({
+    name: item.name,
+    ...(item.file !== undefined ? { file: item.file } : {}),
+  }));
+}
+
+function normalizeExtraPaths(extraPaths?: string[]): string[] {
+  return [...(extraPaths ?? [])];
+}
+
+function sameLive2dAuthorization(authorized: FirstBuildLive2dModel, input: FirstBuildLive2dImportInput): boolean {
+  return authorized.sourceId === input.sourceId
+    && authorized.modelPath === input.modelPath
+    && authorized.rootPath === input.rootPath
+    && authorized.targetDirectory === input.targetDirectory
+    && (authorized.mode ?? 'bundle') === (input.mode ?? 'bundle')
+    && authorized.expectedModelRevision === input.expectedModelRevision
+    && JSON.stringify(normalizeMotions(authorized.motions)) === JSON.stringify(normalizeMotions(input.motions))
+    && JSON.stringify(normalizeExpressions(authorized.expressions)) === JSON.stringify(normalizeExpressions(input.expressions))
+    && JSON.stringify(normalizeExtraPaths(authorized.extraPaths)) === JSON.stringify(normalizeExtraPaths(input.extraPaths));
+}
+
+function collectAllowedNewDirs(
+  baseline: Tree,
+  modelBundle: ModelBundle,
+  operations: ReadonlyArray<{ path: string }>,
+): Set<string> {
+  const allowed = new Set<string>();
+  if (modelBundle.directories) {
+    for (const dir of modelBundle.directories) {
+      if (dir.state === 'create') allowed.add(dir.path);
+    }
+    return allowed;
+  }
+  const rootDir = modelBundle.directory;
+  if (!baseline.has(rootDir)) allowed.add(rootDir);
+  for (const op of operations) {
+    for (let parent = path.posix.dirname(op.path); parent !== rootDir && parent.startsWith(rootDir + '/'); parent = path.posix.dirname(parent)) {
+      if (!baseline.has(parent)) allowed.add(parent);
+    }
+  }
+  return allowed;
 }
 
 /** A run has its own config and coordinator. It is never registered in the regular project list. */
@@ -122,14 +251,18 @@ export class FirstBuildService {
     }
   }
 
-  private async verify(run: Build, updates = new Map<string, string>()): Promise<Tree> {
+  private async verify(
+    run: Build,
+    updates = new Map<string, string>(),
+    allowedNewDirs?: ReadonlySet<string>,
+  ): Promise<Tree> {
     let current: Tree;
     try {
       current = await captureTree(run.project);
     } catch {
       this.pause(run, '无法核对隔离工程的目录和文件状态。');
     }
-    const changed = treeDifference(run.baseline, current, updates);
+    const changed = treeDifference(run.baseline, current, updates, allowedNewDirs);
     if (changed !== undefined) this.pause(run, '检测到工程状态变化：' + changed + '。');
     this.requireActive(run);
     return current;
@@ -144,14 +277,53 @@ export class FirstBuildService {
       throw new AppError('FIRST_BUILD_ENTRY_REQUIRED', '首版授权范围须包含入口场景 start.txt。');
     }
     targets.forEach(target => assertWritePath(target, true));
+    const assetTargets: string[] = [];
     for (const asset of scope.assets) {
       if (!this.config.sources.some(source => source.id === asset.sourceId)) confirmation('素材来源未登记。');
       validateRelativePath(asset.sourcePath);
-      targets.push(assertWritePath(targetPath(importOperation(asset)), true));
+      const target = assertWritePath(targetPath(importOperation(asset)), true);
+      targets.push(target);
+      assetTargets.push(target);
     }
     if (new Set(targets.map(file => file.toLowerCase())).size !== targets.length) {
       throw new AppError('TARGET_COLLISION', '首版范围含有重复的工程路径。');
     }
+
+    const live2dModels = scope.live2dModels ?? [];
+    const seenLive2dDirs = new Set<string>();
+    const live2dEntries: Array<{ model: FirstBuildLive2dModel; directory: string }> = [];
+    for (const model of live2dModels) {
+      if (!this.config.sources.some(source => source.id === model.sourceId)) confirmation('素材来源未登记。');
+      const modelPath = validateRelativePath(model.modelPath);
+      if (modelPath === '') throw new AppError('PATH_INVALID', 'Live2D 模型路径无效。');
+      if (model.rootPath !== '') validateRelativePath(model.rootPath);
+      if (!REVISION_PATTERN.test(model.expectedModelRevision)) {
+        throw new AppError('INVALID_ARGUMENT', 'Live2D expectedModelRevision 须为 SHA-256 摘要。');
+      }
+      for (const extra of model.extraPaths ?? []) validateRelativePath(extra);
+      if ((model.mode ?? 'bundle') === 'bundle') {
+        if (model.motions?.length || model.expressions?.length) {
+          throw new AppError('INVALID_ARGUMENT', 'Use mode "curated" for Live2D motions or expressions selections.');
+        }
+        if (!modelPath.toLowerCase().endsWith('.model3.json')) {
+          throw new AppError('INVALID_ARGUMENT', 'Bundle mode requires a .model3.json modelPath; use mode "curated" for other Live2D entries.');
+        }
+      }
+      const directory = checkedModelDirectory(`game/figure/${model.targetDirectory}`);
+      const foldedDir = directory.toLowerCase();
+      if (seenLive2dDirs.has(foldedDir)) {
+        throw new AppError('TARGET_COLLISION', '首版范围含有重复的 Live2D 模型目录。');
+      }
+      if (assetTargets.some(target => {
+        const foldedTarget = target.toLowerCase();
+        return foldedTarget === foldedDir || foldedTarget.startsWith(foldedDir + '/');
+      })) {
+        throw new AppError('TARGET_COLLISION', '普通素材路径与授权的 Live2D 模型目录冲突。');
+      }
+      seenLive2dDirs.add(foldedDir);
+      live2dEntries.push({ model, directory });
+    }
+
     const template = await captureTree(templateRoot, true);
     if (!TEMPLATE_FILES.every(file => template.get(file)?.revision)) {
       throw new AppError('FIRST_BUILD_TEMPLATE_INVALID', '首版模板需要包含可播放的 WebGAL 运行时、配置和 start.txt。');
@@ -166,14 +338,18 @@ export class FirstBuildService {
       confirmation('复制期间模板或新工程发生变化。');
     }
     for (const target of targets) await mkdir(path.dirname(path.join(project, target)), { recursive: true });
+    if (live2dEntries.length > 0) {
+      // Ensure game/figure exists, but NEVER pre-create game/figure/<targetDirectory>.
+      await mkdir(path.join(project, 'game', 'figure'), { recursive: true });
+    }
     const baseline = await captureTree(project);
     // New parent directories are expected. Template files must still have their copied identities and bytes.
     if (treeDifference(initial, new Map([...baseline].filter(([name, entry]) => entry.revision !== null || initial.has(name)))) !== undefined) {
       confirmation('生成工程目录期间发现意外文件。');
     }
     if (this.closed) confirmation('MCP 连接已关闭。');
-    const config: AppConfig = { version: 1, projects: [{ id, root: project }], sources: this.config.sources };
-    const coordinator = await WriteCoordinator.create(config, path.join(directory, 'state'), {
+    const runConfig: AppConfig = { version: 1, projects: [{ id, root: project }], sources: this.config.sources };
+    const coordinator = await WriteCoordinator.create(runConfig, path.join(directory, 'state'), {
       ...this.coordinatorOptions,
       capabilityCheck: async candidate => {
         if (candidate.id !== id || candidate.root !== project || candidate.terreUrl) return false;
@@ -184,10 +360,19 @@ export class FirstBuildService {
     const expiresAt = Date.now() + ttlMs;
     await writeFile(path.join(directory, 'authorization.json'), JSON.stringify({ id, scope, statement, expiresAt }), { flag: 'wx', mode: 0o600 });
     if (this.closed) confirmation('MCP 连接已关闭。');
-    this.runs.set(id, { id, directory, project, scope, statement, expiresAt, state: 'active', busy: false,
+    const live2dState = new Map<string, Live2dTrackState>(
+      live2dEntries.map(({ model, directory: modelDir }) => [
+        model.targetDirectory.toLowerCase(),
+        { model, directory: modelDir, entryIncluded: false, appliedFiles: new Map(), planIds: new Set() },
+      ]),
+    );
+    this.runs.set(id, {
+      id, directory, project, runConfig, scope, statement, expiresAt, state: 'active', busy: false,
       baseline, requiredTargets: new Map(targets.map(target => [target, initial.get(target)?.revision ?? null])),
-      receipts: new Map(), coordinator, writer: new BusinessWriteService(config, coordinator, this.owner),
-      reader: new ReadService(config) });
+      live2dState, receipts: new Map(), handoffs: [], coordinator,
+      writer: new BusinessWriteService(runConfig, coordinator, this.owner),
+      reader: new ReadService(runConfig),
+    });
     return { runId: id, storyRevision: scope.storyRevision, expiresAt, state: 'active', requiresTerreHandoff: false };
   }
 
@@ -264,6 +449,186 @@ export class FirstBuildService {
     });
   }
 
+  async importLive2d(input: FirstBuildLive2dImportInput) {
+    return this.runExclusive(input.runId, async run => {
+      if (input.storyRevision !== run.scope.storyRevision) this.pause(run, '剧本版本超出本次授权。');
+      const track = run.live2dState.get(input.targetDirectory.toLowerCase());
+      if (!track || !sameLive2dAuthorization(track.model, input)) {
+        this.pause(run, 'Live2D 模型导入参数超出本次授权：' + input.targetDirectory + '。');
+      }
+      const mode = input.mode ?? 'bundle';
+      const digest = signature({
+        type: 'import_live2d',
+        sourceId: input.sourceId,
+        modelPath: input.modelPath,
+        rootPath: input.rootPath,
+        targetDirectory: input.targetDirectory,
+        mode,
+        expectedModelRevision: input.expectedModelRevision,
+        motions: normalizeMotions(input.motions),
+        expressions: normalizeExpressions(input.expressions),
+        extraPaths: normalizeExtraPaths(input.extraPaths),
+        batchIndex: input.batchIndex ?? null,
+        previousPlanId: input.previousPlanId ?? null,
+      });
+      await this.verify(run);
+      const replay = run.receipts.get(input.idempotencyKey);
+      if (replay) {
+        if (replay.digest !== digest || !replay.outcome || !replay.live2d) {
+          this.pause(run, '批次键已用于其他请求或缺少已核对的回执。');
+        }
+        return { planId: replay.planId, ...replay.outcome, replayed: true, ...replay.live2d };
+      }
+      if (input.previousPlanId !== undefined && !track.planIds.has(input.previousPlanId)) {
+        this.pause(run, 'previousPlanId 不属于此首版中该 Live2D 模型的已核对批次。');
+      }
+
+      const draftRequest = {
+        projectId: run.id,
+        sourceId: input.sourceId,
+        modelPath: input.modelPath,
+        targetDirectory: input.targetDirectory,
+        mode,
+        rootPath: input.rootPath,
+        ...(input.motions?.length ? { motions: input.motions } : {}),
+        ...(input.expressions?.length ? { expressions: input.expressions } : {}),
+        ...(input.extraPaths?.length ? { extraPaths: input.extraPaths } : {}),
+        ...(input.batchIndex !== undefined ? { batchIndex: input.batchIndex } : {}),
+        ...(input.previousPlanId !== undefined ? { previousPlanId: input.previousPlanId } : {}),
+      };
+
+      let draft: ImportReview;
+      try {
+        draft = await planLive2dImport(
+          run.runConfig,
+          draftRequest,
+          async () => { throw new AppError('FIRST_BUILD_CONFIRMATION_REQUIRED', '草稿阶段不应写入计划。'); },
+        );
+      } catch (error) {
+        const { code } = publicError(error);
+        if (code === 'FIRST_BUILD_CONFIRMATION_REQUIRED') throw error;
+        if (['SOURCE_CHANGED', 'FILE_CHANGED', 'PATH_INVALID', 'TARGET_EXISTS', 'TARGET_CONFLICT'].includes(code)) {
+          this.pause(run, 'Live2D 草稿检查检测到状态变化（' + code + '）。');
+        }
+        throw error;
+      }
+      if (draft.blockingIssues.length > 0) {
+        const codes = draft.blockingIssues.map(issue => issue.code).join('、');
+        this.pause(run, 'Live2D 导入检查未通过（' + codes + '）。');
+      }
+      if (draft.modelRevision === null || draft.modelRevision !== track.model.expectedModelRevision) {
+        this.pause(run, 'Live2D 模型版本与授权记录不一致。');
+      }
+      if (draft.noOp || draft.paths.length === 0) {
+        if (draft.noOp && track.entryIncluded) {
+          return {
+            noOp: true,
+            modelTargetPath: draft.modelTargetPath,
+            modelRevision: draft.modelRevision,
+            batch: draft.batch,
+            motions: draft.motions,
+            expressions: draft.expressions,
+          };
+        }
+        throw new AppError('FIRST_BUILD_CANDIDATE_INVALID', '没有可提交的 Live2D 批次文件。');
+      }
+
+      const window = Math.min(WRITE_LIMITS.sessionTtlMs, run.expiresAt - Date.now());
+      if (window <= 0) this.pause(run, '首版授权已过期。');
+      const session = run.coordinator.sessions.begin(
+        this.owner, run.id, { source: 'user-message', statement: run.statement }, draft.paths, window,
+      );
+      let pending = false;
+      try {
+        let capturedModel: ModelBundle | undefined;
+        let capturedPlan: WritePlan | undefined;
+        const planned = await planLive2dImport(
+          run.runConfig,
+          { ...draftRequest, sessionId: session.id, expectedBundleRevision: draft.bundleRevision! },
+          async (sessionId, files, model) => {
+            capturedModel = model;
+            capturedPlan = await run.coordinator.plan(this.owner, sessionId, run.id, files, undefined, undefined, model);
+            return capturedPlan;
+          },
+        );
+        if (!planned.committable || !planned.planId || !capturedModel || !capturedPlan || planned.blockingIssues.length > 0) {
+          this.pause(run, 'Live2D 批次计划无法确认提交。');
+        }
+        if (planned.modelRevision !== track.model.expectedModelRevision) {
+          this.pause(run, 'Live2D 模型版本在生成计划期间发生变化。');
+        }
+        const planId = planned.planId;
+        await writeFile(
+          path.join(run.directory, planId + '.pending.json'),
+          JSON.stringify({
+            key: input.idempotencyKey,
+            digest,
+            planId,
+            operations: capturedPlan.operations.map(({ path: opPath, expectedRevision, newRevision }) => ({
+              path: opPath,
+              beforeRevision: expectedRevision,
+              afterRevision: newRevision,
+            })),
+          }),
+          { flag: 'wx', mode: 0o600 },
+        );
+        const receipt: Receipt = { digest, planId };
+        run.receipts.set(input.idempotencyKey, receipt);
+        this.requireActive(run);
+        pending = true;
+        const rawOutcome = await run.coordinator.apply(this.owner, session.id, planId, input.idempotencyKey);
+        if (rawOutcome.status !== 'complete' || rawOutcome.warnings?.length) {
+          this.pause(run, 'Live2D 写入结果需要核对，计划 ' + planId + '。');
+        }
+        const updates = new Map(rawOutcome.operations.map(op => [op.path, op.newRevision]));
+        const allowedNewDirs = collectAllowedNewDirs(run.baseline, capturedModel, rawOutcome.operations);
+        run.baseline = await this.verify(run, updates, allowedNewDirs);
+        const outcome: BusinessApplyResult = {
+          batchId: rawOutcome.batchId,
+          status: rawOutcome.status,
+          replayed: rawOutcome.replayed,
+          ...(rawOutcome.errorCode ? { errorCode: rawOutcome.errorCode } : {}),
+          ...(rawOutcome.warnings?.length ? { warnings: rawOutcome.warnings } : {}),
+          operations: rawOutcome.operations.map((op, index) => ({
+            path: op.path,
+            beforeRevision: op.expectedRevision,
+            afterRevision: op.newRevision,
+            phase: op.phase,
+            ...(op.backup ? { backupId: `${rawOutcome.batchId}:${index}` } : {}),
+          })),
+        };
+        const live2dMeta: Live2dReceiptMeta = {
+          modelTargetPath: planned.modelTargetPath,
+          modelRevision: planned.modelRevision,
+          batch: planned.batch,
+          motions: planned.motions,
+          expressions: planned.expressions,
+        };
+        await writeFile(path.join(run.directory, planId + '.result.json'), JSON.stringify(outcome), { flag: 'wx', mode: 0o600 });
+        receipt.outcome = outcome;
+        receipt.live2d = live2dMeta;
+        track.planIds.add(planId);
+        for (const op of outcome.operations) {
+          track.appliedFiles.set(op.path, op.afterRevision);
+        }
+        if (planned.batch.entryIncluded) {
+          track.entryIncluded = true;
+          track.modelTargetPath = planned.modelTargetPath ?? undefined;
+        }
+        return { planId, ...outcome, ...live2dMeta };
+      } catch (error) {
+        const { code } = publicError(error);
+        if (code === 'FIRST_BUILD_CONFIRMATION_REQUIRED') throw error;
+        if (pending || ['SOURCE_CHANGED', 'REVISION_CONFLICT', 'TARGET_EXISTS', 'TARGET_CONFLICT', 'PATH_INVALID', 'FILE_CHANGED'].includes(code)) {
+          this.pause(run, 'Live2D 批次需要核对，原因 ' + code + '。');
+        }
+        throw error;
+      } finally {
+        run.coordinator.sessions.end(session.id, this.owner);
+      }
+    });
+  }
+
   async inspect(runId: string, scenePath?: string, candidateText?: string): Promise<unknown> {
     const run = !this.closed ? this.runs.get(runId) : undefined;
     if (!run) {
@@ -289,7 +654,7 @@ export class FirstBuildService {
     }));
     return {
       state: run.state, requiresUserConfirmation: run.state !== 'active',
-      reason: run.reason, expiresAt: run.expiresAt, batches,
+      reason: run.reason, expiresAt: run.expiresAt, batches, handoffs: [...run.handoffs],
       ...(run.state === 'delivered' ? { projectPath: run.project, snapshotPath: run.preview?.snapshotPath, previewUrl: run.preview?.url } : {}),
       ...(run.state === 'active' ? { project: await run.reader.inspect(run.id), scan: await run.reader.scan(run.id, {}) } : {}),
       ...(run.state === 'paused' ? {
@@ -309,6 +674,22 @@ export class FirstBuildService {
       const saved = run.baseline.get(target)?.revision;
       return !saved || saved === original || writes.get(target) !== saved;
     }).map(([target]) => target);
+    for (const track of run.live2dState.values()) {
+      if (!track.entryIncluded || !track.modelTargetPath) {
+        missing.push(track.directory);
+        continue;
+      }
+      const manifestSaved = run.baseline.get(track.modelTargetPath)?.revision;
+      if (!manifestSaved || manifestSaved !== track.appliedFiles.get(track.modelTargetPath)) {
+        missing.push(track.modelTargetPath);
+        continue;
+      }
+      for (const [filePath, expectedRev] of track.appliedFiles) {
+        if (run.baseline.get(filePath)?.revision !== expectedRev) {
+          missing.push(filePath);
+        }
+      }
+    }
     if (missing.length) {
       const detail = missing.slice(0, 8).join('、');
       throw new AppError('FIRST_BUILD_INCOMPLETE', '仍有 ' + missing.length + ' 项必交产物未写入并读回：' + detail + '。');
@@ -363,6 +744,114 @@ export class FirstBuildService {
       run.preview = { ...preview, snapshotId: id, snapshotPath, snapshotTree, projectTree: run.baseline };
       return { runId, state: run.state, snapshotId: id, previewUrl: preview.url };
     });
+  }
+
+  async handoff(input: FirstBuildHandoffInput): Promise<HandoffReceipt> {
+    const run = this.find(input.runId);
+    if (run.state !== 'delivered') {
+      throw new AppError('FIRST_BUILD_NOT_DELIVERED', 'Only a delivered first-build snapshot can be handed off to Terre.');
+    }
+    if (run.busy) {
+      throw new AppError('FIRST_BUILD_BUSY', '该首版仍在处理，请等待结果。');
+    }
+    const statement = input.statement.trim();
+    if (!statement) {
+      throw new AppError('INVALID_ARGUMENT', 'A current user approval statement is required for handoff.');
+    }
+    const preview = run.preview;
+    if (!preview || preview.snapshotId !== input.snapshotId) {
+      throw new AppError('FIRST_BUILD_PREVIEW_REQUIRED', 'The handoff snapshotId does not match the delivered snapshot.');
+    }
+    const gameDir = validateGameDir(input.gameDir);
+    if (input.terreUrl !== undefined) {
+      normalizeTerreUrl(input.terreUrl);
+    }
+
+    run.busy = true;
+    try {
+      const canonicalTerreRoot = await resolveAllowedTerreRoot(
+        this.config,
+        this.location,
+        input.terreGamesRoot,
+        this.normalStateRoot,
+      );
+      const plannedTargetPath = path.join(canonicalTerreRoot, gameDir);
+      if (this.config.projects.some(project => within(project.root, plannedTargetPath) || within(plannedTargetPath, project.root))) {
+        throw new AppError('FIRST_BUILD_ROOT_OVERLAP', 'The handoff target overlaps an existing registered project.');
+      }
+
+      // Validate projectId syntax + collision and build snippet BEFORE copying anything.
+      const configSnippet = buildConfigSnippet({
+        runId: run.id,
+        targetPath: plannedTargetPath,
+        gameDir,
+        terreUrl: input.terreUrl,
+        projectId: input.projectId,
+        projectName: input.projectName,
+        existingProjectIds: this.config.projects.map(project => project.id),
+      });
+
+      let currentSnapshot: Tree;
+      try {
+        currentSnapshot = await captureTree(preview.snapshotPath);
+      } catch {
+        throw new AppError('FIRST_BUILD_PREVIEW_REQUIRED', 'The delivered snapshot is unavailable for handoff.');
+      }
+      if (treeDifference(preview.snapshotTree, currentSnapshot) !== undefined
+        || [...preview.snapshotTree].some(([name, entry]) => currentSnapshot.get(name)?.fingerprint !== entry.fingerprint)) {
+        throw new AppError('FIRST_BUILD_PREVIEW_REQUIRED', 'The delivered snapshot has changed since delivery.');
+      }
+      assertCleanSnapshot(currentSnapshot);
+
+      const handoffId = randomUUID();
+      const { targetPath: copiedPath, fileCount } = await copySnapshotToTarget({
+        snapshotPath: preview.snapshotPath,
+        snapshotTree: currentSnapshot,
+        terreGamesRoot: canonicalTerreRoot,
+        gameDir,
+        handoffId,
+      });
+
+      const terre = await runOptionalTerreCheck({
+        projectId: configSnippet.project.id,
+        targetPath: copiedPath,
+        gameDir,
+        terreUrl: input.terreUrl,
+        verifyTerre: input.verifyTerre,
+      });
+
+      const receipt: HandoffReceipt = {
+        handoffId,
+        runId: run.id,
+        snapshotId: preview.snapshotId,
+        terreGamesRoot: canonicalTerreRoot,
+        gameDir,
+        targetPath: copiedPath,
+        createdAt: Date.now(),
+        configModified: false,
+        verified: true,
+        fileCount,
+        statement,
+        configSnippet: { ...configSnippet, project: { ...configSnippet.project, root: copiedPath } },
+        ...(terre !== undefined ? { terre } : {}),
+      };
+      run.handoffs.push(receipt);
+      try {
+        await writeFile(
+          path.join(run.directory, `handoff-${handoffId}.json`),
+          JSON.stringify(receipt),
+          { flag: 'wx', mode: 0o600 },
+        );
+      } catch {
+        throw new AppError(
+          'FIRST_BUILD_HANDOFF_UNCERTAIN',
+          `The handoff copy succeeded at ${copiedPath} (handoffId: ${handoffId}), but persisting the receipt failed.`,
+        );
+      }
+      return receipt;
+    } finally {
+      run.busy = false;
+    }
   }
 
   cancel(runId: string) {
