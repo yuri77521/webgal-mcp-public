@@ -205,6 +205,25 @@ const parser = new SceneParserCtor(
   SCRIPT_CONFIG,
 );
 
+// Keep the physical line numbers and exact parser semantics used by scene_validate.
+export function playbackLines(text: string, scenePath: string) {
+  ensureTextWithinLimit(text, 'Scene text');
+  const name = normalizeScenePath(scenePath);
+  const scene = parser.parse(stripBom(text), name, `game/scene/${name}`) as unknown as ParsedScene;
+  return scene.sentenceList.filter(s => !s.isLineBreakHolder).map(s => ({
+    line: s.startLine + 1, endLine: s.endLine + 1,
+    command: COMMAND_NAME_BY_TYPE.get(s.command) ?? s.commandRaw,
+    text: s.content.trim(),
+    transitionMs: s.args.reduce((max, arg) =>
+      ['duration', 'enterDuration', 'exitDuration'].includes(arg.key) && typeof arg.value === 'number'
+        ? Math.max(max, arg.value) : max, 0),
+    dynamic: hasDynamicToken(s.content) || s.args.some(arg =>
+      ['when', 'concat', 'continue'].includes(arg.key) || (arg.key === 'next' && s.command === 0) ||
+      (typeof arg.value === 'string' && hasDynamicToken(arg.value))),
+    id: s.args.find(arg => arg.key === 'id')?.value,
+  }));
+}
+
 export async function analyzeScene(
   text: string,
   scenePath: string,

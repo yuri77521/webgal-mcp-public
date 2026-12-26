@@ -53,7 +53,7 @@ function makeEdit(scene, start, before, after) {
 }
 
 function run({ mode, scene, projectId, needle, firstLine, lastLine = firstLine, before, after, receipt,
-  target, x, duration, cues }, cueBeforeLine) {
+  target, x, duration, cues, source, cueLine }, cueBeforeLine) {
   check(projectId && scene?.source === 'disk' && typeof scene.path === 'string'
     && validText(scene.text) && ['utf-8', 'utf-8-bom'].includes(scene.encoding), 'Use an original scene_read snapshot.');
   const raw = bytes(scene.text, scene.encoding);
@@ -108,6 +108,14 @@ function run({ mode, scene, projectId, needle, firstLine, lastLine = firstLine, 
     check(typeof needle === 'string' && needle.length > 0, 'Supply a nonempty literal.');
     return lines.flatMap((line, i) => line.text.includes(needle)
       ? [{ line: i + 1, text: line.text, ...context(lines, i, 1) }] : []);
+  }
+  if (mode === 'tester-draft') {
+    check(source?.status === 'unique' && source.evidence === 'linear-prefix' && source.candidates?.length === 1, 'Playback location is ambiguous or lacks verified opening order.');
+    const location = source.candidates[0];
+    check(location.path === scene.path && location.revision === scene.revision, 'Playback source is stale or belongs to another scene.');
+    const selected = cueLine === undefined ? location : location.cues?.find(c => c.line === cueLine);
+    check(selected, 'The selected cue was not reported for this page.');
+    return run({ mode: 'draft', projectId, scene, firstLine: selected.line, lastLine: selected.endLine, before, after });
   }
   if (mode === 'draft') {
     check(Number.isInteger(firstLine) && Number.isInteger(lastLine)

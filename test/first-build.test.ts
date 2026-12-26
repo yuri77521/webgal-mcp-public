@@ -95,7 +95,8 @@ afterEach(async () => {
 });
 
 describe('Creator isolated first build over real stdio and disk', () => {
-  it('authorizes one build across more than one batch, verifies its files, and delivers only the read-only snapshot', async () => {
+  // This test writes a full maxFiles batch plus replay, second batch, and preview snapshot on real disk over stdio.
+  it('authorizes one build across more than one batch, verifies its files, and delivers only the read-only snapshot', { timeout: 45_000 }, async () => {
     const names = Array.from({ length: WRITE_LIMITS.maxFiles }, (_, index) => 'part-' + index + '.txt');
     const asset = { kind: 'background', path: 'station.png', sourceId: 'library', sourcePath: 'station.png',
       expectedSourceRevision: digest(assetBytes) };

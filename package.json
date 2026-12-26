@@ -1,6 +1,6 @@
 {
   "name": "webgal-mcp",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "private": true,
   "license": "AGPL-3.0-or-later",
   "type": "module",
@@ -30,12 +30,15 @@
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",
+    "playwright-core": "1.66.1",
+    "pngjs": "7.0.0",
     "webgal-parser": "4.6.7",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "2.4.0",
     "@types/node": "24.19.2",
+    "@types/pngjs": "6.0.5",
     "typescript": "6.0.3",
     "vite": "8.3.8",
     "vitest": "5.1.0"

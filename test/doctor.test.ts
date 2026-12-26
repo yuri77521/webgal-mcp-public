@@ -30,7 +30,7 @@ it('reports runtime and optional skills without requiring a server or config', (
   expect(result.status).toBe(0);
   const report = JSON.parse(result.stdout);
   expect(report.runtime.version).toBe(packageInfo.version);
-  expect(Object.values(report.skills)).toEqual(Array(5).fill('matches'));
+  expect(Object.values(report.skills)).toEqual(Array(6).fill('matches'));
   expect(report.config).toBeUndefined();
   expect(run('doctor', '--state-root', dir).status).toBe(2);
   expect(run('doctor', '--bad-arg').status).toBe(2);

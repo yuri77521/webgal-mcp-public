@@ -10,7 +10,7 @@ import { createTerreBatchInspector } from './terre.js';
 import { ReadService } from './service.js';
 import { LIMITS } from './types.js';
 
-const skills = ['webgal-creator', 'webgal-editor', 'webgal-librarian', 'webgal-live2d', 'webgal-staging'];
+const skills = ['webgal-creator', 'webgal-editor', 'webgal-librarian', 'webgal-live2d', 'webgal-staging', 'webgal-tester'];
 
 async function compareSkill(base: string, name: string) {
   const bundled = path.resolve(import.meta.dirname, '../skills', name);

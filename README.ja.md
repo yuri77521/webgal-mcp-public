@@ -100,6 +100,8 @@ npm run build
 
 設定ファイルを作成したら、`node dist/cli.js doctor --config ./webgal-mcp.local.json` を実行します。MCP が起動できない場合でも、ディレクトリや Terre への接続を確認できます。プロジェクトのディレクトリが見つからない場合は読み取り専用になるため、設定を修正して再接続してください。
 
+ローカルの Chrome で台詞と話者名を確認し、画面を保存するには [WebGAL Tester](docs/tool-reference.md#本机播放验收) を参照してください。
+
 詳しい設定形式、クライアント別の接続方法、Live2D インポート手順、エラー対処法は各ドキュメントをご参照ください（ドキュメント本文は簡体字中国語です）：
 
 - [ツールリファレンス・手動インストール（Codex 連携・制御付き書き込み・Live2D）](docs/tool-reference.md)
