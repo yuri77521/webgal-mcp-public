@@ -386,7 +386,8 @@ describe('v5 asset write engine (replace, delete, streamed backup/restore, 128-o
       coordinator.plan(ownerId, mixedSession.id, projectId, mixedChanges),
       'INVALID_ARGUMENT',
     );
-  }, 60_000);
+  // 128-file replace + 128-file restore executes 500+ fsync'd file ops on Windows NTFS CI VMs.
+  }, 120_000);
 
   it('allows sequential multi-batch applies under pathPrefixes and enforces prefix boundaries strictly', async () => {
     await writeFile(path.join(projectRoot, 'game', 'vocal', 'a.ogg'), 'a1');
