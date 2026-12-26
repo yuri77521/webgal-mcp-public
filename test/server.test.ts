@@ -1,6 +1,8 @@
 import { beforeAll, afterAll, describe, expect, it } from 'vitest';
 import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
@@ -106,6 +108,73 @@ afterAll(async () => {
   if (temporary) await rm(temporary, { recursive: true, force: true });
 });
 describe('P1 real stdio read-only tool surface', () => {
+  it('shares API probes but limits concurrent mappings and preserves project order', async () => {
+    let active = 0;
+    let peak = 0;
+    const requests = new Map<string, number>();
+    const server = createServer((request, response) => {
+      const url = request.url!;
+      requests.set(url, (requests.get(url) ?? 0) + 1);
+      if (url === '/api/test') return response.end('WebGAL Terre Application API Test OK');
+      if (url === '/api-json') return response.end(JSON.stringify({
+        openapi: '3.0.0', info: { title: 'WebGAL Terre API' },
+        paths: { '/api/test': { get: {} }, '/api/manageGame/readGameAssets/{readDirPath}': { get: {} } },
+      }));
+      const game = url.split('/')[4];
+      peak = Math.max(peak, ++active);
+      setTimeout(() => {
+        active--;
+        response.end(JSON.stringify({ readDirPath: `${game}/game/scene`,
+          dirPath: path.join(game === 'game2' ? brokenProject : project, 'game/scene'), dirInfo: [] }));
+      }, game === 'game0' ? 200 : 80);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing test port');
+      const projects = Array.from({ length: 9 }, (_, i) => ({
+        id: 'p' + i, root: project, terreGameDir: 'game' + i,
+        terreUrl: `http://127.0.0.1:${address.port}${i % 2 ? '/' : ''}`,
+      }));
+      const file = path.join(temporary, 'batch.json');
+      await writeFile(file, JSON.stringify({ version: 1, projects }));
+      const result = await promisify(execFile)(process.execPath,
+        [cli, 'doctor', '--config', file, '--skills-dir', temporary]).catch(error => {
+          expect(error.code).toBe(1);
+          return { stdout: String(error.stdout) };
+        });
+      const report = JSON.parse(result.stdout).config;
+      expect(report.projects.map((p: { id: string }) => p.id)).toEqual(projects.map(p => p.id));
+      expect(report.projects.map((p: { ok: boolean }) => p.ok)).toEqual(projects.map(p => p.id !== 'p2'));
+      expect(requests.get('/api/test')).toBe(1);
+      expect(requests.get('/api-json')).toBe(1);
+      expect(requests.size).toBe(11);
+      expect(peak).toBeGreaterThan(1);
+      expect(peak).toBeLessThanOrEqual(4);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it('doctor checks the selected Terre mapping and returns a nonzero exit on mismatch', async () => {
+    const file = path.join(temporary, 'doctor.json');
+    const { projects } = JSON.parse(await readFile(path.join(temporary, 'config.json'), 'utf8'));
+    await writeFile(file, JSON.stringify({ version: 1, projects: [projects[1]] }));
+    const run = () => promisify(execFile)(process.execPath, [cli, 'doctor', '--config', file, '--skills-dir', temporary]);
+    try {
+      terreMode = 'healthy';
+      const { stdout } = await run();
+      expect(JSON.parse(stdout).config.projects[0].terre.mappingStatus).toBe('verified');
+      expect(stdout).not.toContain('private-stub');
+      terreMode = 'mismatch';
+      await expect(run()).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining('"mismatch"') });
+    } finally {
+      terreMode = 'healthy';
+    }
+  });
+
   it('exposes the read tools and no mutation surface', async () => {
     const tools = (await client.listTools()).tools;
     expect(tools.map(t => t.name).sort()).toEqual(['webgal_status', 'project_list', 'project_inspect', 'project_scan', 'scene_list', 'scene_read', 'scene_validate', 'asset_list', 'live2d_model_discover', 'live2d_model_inspect', 'live2d_model_entries', 'game_config_read', 'preview_get_url'].sort());

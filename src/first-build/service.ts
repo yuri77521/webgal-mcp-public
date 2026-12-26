@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, mkdir, realpath, writeFile } from 'node:fs/promises';
+import { cp, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { BusinessWriteService, targetPath, type BusinessApplyResult, type BusinessAssetKind, type BusinessOperation } from '../changes/business.js';
 import { WriteCoordinator, type CoordinatorOptions } from '../changes/coordinator.js';
@@ -9,9 +9,10 @@ import { AppError, publicError } from '../errors.js';
 import { validateRelativePath } from '../filesystem.js';
 import { ReadService } from '../service.js';
 import type { AppConfig, FirstBuildConfig } from '../types.js';
+import { assertIsolatedRoot, TEMPLATE_FILES } from './requirements.js';
 import { openPreview, type LocalPreview } from './preview.js';
 import { inspectArchivedBuild } from './archive.js';
-import { captureTree, sameContents, treeDifference, within, type Tree } from './tree.js';
+import { captureTree, sameContents, treeDifference, type Tree } from './tree.js';
 
 export interface FirstBuildAsset {
   kind: BusinessAssetKind;
@@ -134,20 +135,9 @@ export class FirstBuildService {
     return current;
   }
 
-  private async assertIsolatedRoot(): Promise<void> {
-    const { root, templateRoot, terreGamesRoots } = this.location;
-    const protectedRoots = [templateRoot, ...terreGamesRoots,
-      ...this.config.projects.map(project => project.root), ...this.config.sources.map(source => source.root)];
-    if (path.relative(root, await realpath(root)) !== '' ||
-      protectedRoots.some(other => within(root, other) || within(other, root)) ||
-      within(root, path.resolve(this.normalStateRoot)) || within(path.resolve(this.normalStateRoot), root)) {
-      throw new AppError('FIRST_BUILD_ROOT_OVERLAP', '首版工作区必须与模板、素材库、Terre 工程和普通写入状态分开。');
-    }
-  }
-
   async begin(scope: FirstBuildScope, statement: string) {
     if (this.closed) confirmation('MCP 连接已关闭。');
-    await this.assertIsolatedRoot();
+    await assertIsolatedRoot(this.config, this.location, this.normalStateRoot);
     const { root, templateRoot } = this.location;
     const targets = scope.scenes.map(scene => targetPath({ type: 'create_scene', path: scene, text: '' }));
     if (!targets.includes('game/scene/start.txt')) {
@@ -163,7 +153,7 @@ export class FirstBuildService {
       throw new AppError('TARGET_COLLISION', '首版范围含有重复的工程路径。');
     }
     const template = await captureTree(templateRoot, true);
-    if (!['index.html', 'game/config.txt', 'game/scene/start.txt'].every(file => template.get(file)?.revision)) {
+    if (!TEMPLATE_FILES.every(file => template.get(file)?.revision)) {
       throw new AppError('FIRST_BUILD_TEMPLATE_INVALID', '首版模板需要包含可播放的 WebGAL 运行时、配置和 start.txt。');
     }
     const id = randomUUID();
@@ -281,7 +271,7 @@ export class FirstBuildService {
       if (scenePath !== undefined) {
         throw new AppError('FIRST_BUILD_ARCHIVE_ONLY', '旧连接的首版仅支持只读查看批次回执。');
       }
-      await this.assertIsolatedRoot();
+      await assertIsolatedRoot(this.config, this.location, this.normalStateRoot);
       return inspectArchivedBuild(this.location.root, runId);
     }
     if (run.state === 'active' && Date.now() >= run.expiresAt) {

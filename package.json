@@ -1,6 +1,6 @@
 {
   "name": "webgal-mcp",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "license": "AGPL-3.0-or-later",
   "type": "module",
@@ -9,6 +9,7 @@
   "bin": { "webgal-mcp": "dist/cli.js" },
   "files": [
     "dist",
+    "skills/webgal-*/**/*.{md,mjs,py,yaml}",
     "README.md",
     "README.zh-TW.md",
     "README.en.md",

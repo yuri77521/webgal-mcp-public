@@ -512,7 +512,8 @@ it('keeps a stable reviewed revision and resumes after an intermediate dependenc
     ) });
 });
 
-it('keeps nextBatchIndex stable after a non-final batch completes', async () => {
+// This test publishes both batches (34 textures) on the real filesystem.
+it('keeps nextBatchIndex stable after a non-final batch completes', { timeout: 45_000 }, async () => {
   await putBatchSource();
   const input = {
     projectId: 'test',

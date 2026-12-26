@@ -47,6 +47,37 @@ function isNodeError(error: unknown, codes: string[]): boolean {
   return typeof code === 'string' && codes.includes(code);
 }
 
+// Resolve the existing ancestor without creating anything. A dangling link is
+// an invalid root, not an ordinary missing suffix that could be created later.
+export async function resolveStateRootCandidate(requestedRoot: string): Promise<string> {
+  let existing = path.resolve(requestedRoot);
+  const missingSegments: string[] = [];
+  while (true) {
+    try {
+      await lstat(existing);
+    } catch (error) {
+      const parent = path.dirname(existing);
+      if (!isNodeError(error, ['ENOENT']) || parent === existing) {
+        fail('STATE_ROOT_INVALID', 'The state root could not be resolved.');
+      }
+      missingSegments.unshift(path.basename(existing));
+      existing = parent;
+      continue;
+    }
+
+    try {
+      const canonical = await realpath(existing);
+      if (!(await stat(canonical)).isDirectory()) {
+        fail('STATE_ROOT_INVALID', 'The state root is not a directory.');
+      }
+      return path.join(canonical, ...missingSegments);
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      fail('STATE_ROOT_INVALID', 'The state root could not be resolved.');
+    }
+  }
+}
+
 function casefoldForPlatform(value: string): string {
   return process.platform === 'win32' ? value.toLowerCase() : value;
 }
@@ -209,7 +240,7 @@ export class StateStore {
       configuredRoots.push({ lexical, canonical });
     }
 
-    const expectedCanonical = await StateStore.resolveStateRootCandidate(requestedRoot);
+    const expectedCanonical = await resolveStateRootCandidate(requestedRoot);
     StateStore.assertDisjoint(requestedRoot, expectedCanonical, configuredRoots);
 
     try {
@@ -246,47 +277,6 @@ export class StateStore {
     }
 
     return new StateStore(canonical, configuredRoots);
-  }
-
-  private static async resolveStateRootCandidate(requestedRoot: string): Promise<string> {
-    let existing = requestedRoot;
-    const missingSegments: string[] = [];
-
-    while (true) {
-      try {
-        const entryStat = await lstat(existing);
-        if (entryStat.isSymbolicLink()) {
-          const canonical = await realpath(existing);
-          const canonicalStat = await stat(canonical);
-          if (!canonicalStat.isDirectory()) {
-            fail('STATE_ROOT_INVALID', 'The state root is not a directory.');
-          }
-          return path.join(canonical, ...missingSegments);
-        }
-        if (!entryStat.isDirectory()) {
-          fail('STATE_ROOT_INVALID', 'The state root is not a directory.');
-        }
-        const canonical = await realpath(existing);
-        return path.join(canonical, ...missingSegments);
-      } catch (error) {
-        if (error instanceof AppError) {
-          throw error;
-        }
-        if (!isNodeError(error, ['ENOENT', 'ENOTDIR'])) {
-          fail('STATE_ROOT_INVALID', 'The state root could not be resolved.');
-        }
-        if (isNodeError(error, ['ENOTDIR'])) {
-          fail('STATE_ROOT_INVALID', 'A state root parent is not a directory.');
-        }
-      }
-
-      const parent = path.dirname(existing);
-      if (parent === existing) {
-        fail('STATE_ROOT_INVALID', 'The state root could not be resolved.');
-      }
-      missingSegments.unshift(path.basename(existing));
-      existing = parent;
-    }
   }
 
   private static assertDisjoint(

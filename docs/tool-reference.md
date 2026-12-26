@@ -69,6 +69,27 @@ npm run build
 }
 ```
 
+### 启动前检查
+
+在仓库目录执行以下命令。第一条检查 Node.js、MCP 版本和本机 Skills，第二条还会检查你指定的配置文件。
+
+```powershell
+node dist/cli.js doctor
+node dist/cli.js doctor --config ./webgal-mcp.local.json
+```
+
+如果已安装命令行程序，也可以运行 `webgal-mcp doctor`。默认对照用户目录下的 `.codex/skills`，其他客户端请加 `--skills-dir <目录>`。Skills 没有独立版本号，`matches` 表示随附文件的内容一致（忽略行尾差异）。可选 Skill 缺失或不同只提示，不自动覆盖。
+
+Doctor 输出 JSON，不修改配置或工程。未指定配置时不会自动查找客户端设置。指定配置后，它检查已保存的工程文件、已配置的本机 Terre API 和工程映射、素材来源目录能否打开，以及可选首版模板的入口文件。它不验证素材索引内容、写入权限或游戏播放。未配置 Terre 或首版功能不算故障。退出码 0 表示已检查项目通过，1 表示有故障，2 表示命令参数有误。
+
+每次运行最多并行检查 4 个工程。同一次检查中，同一 Terre 地址共用 API 健康检查，每个工程仍单独核对场景目录映射，结果按配置顺序返回。
+
+`config.firstBuildStatus` 的值为 `not_configured`（未配置）、`invalid`（配置失效或无法完成隔离检查）或 `ready`（已通过本次预检）。预检要求模板包含 `index.html`、`game/config.txt`、`game/scene/start.txt`，首版工作区与模板、工程、素材源和 Terre 工程库不得相同或互相包含。要检查普通写入状态目录，请同时传入启动 MCP 时使用的 `--state-root <目录>`，并核对 `config.stateRootChecked`。模板的文件名及各级目录名必须与上述大小写完全一致。状态目录会同时检查指定路径与解析链接后的实际位置，未创建的子目录按最近的现有父目录判断，检查不会创建目录。预检不会启用工具，实际创建前仍会检查完整模板和写入授权。
+
+若看到 `projects[1].root`，请核对第二个工程的目录（从 0 开始编号）。单个工程目录不存在时，服务器跳过该工程，所有写入和首版工具暂停。用不带参数的 `webgal_status` 查看 `issues`。修正路径或移除失效登记并重启连接，再检查 `writeToolsEnabled`。重复 ID、非法 Terre 映射、指向普通文件的工程路径或失效的素材及首版目录仍会阻止启动。
+
+### 登记到 Codex
+
 在仓库目录登记到 Codex：
 
 ```powershell
@@ -242,7 +263,7 @@ node dist/cli.js --config webgal-mcp.local.json --state-root "<absolute-private-
 
 ## Creator 隔离首版
 
-在本机 JSON 配置中加入可选的 firstBuild，并用 --state-root 启动 MCP。下例中的目录应预先存在；templateRoot 指向含 index.html 和 game/scene/start.txt 的可信本机空白 WebGAL 播放模板。root 专用于隔离首版，应与模板、所有素材源、普通写入状态目录和 Terre 工程目录分开。terreGamesRoots 列出本机 Terre 管理的工程库目录；没有 Terre 工程库的测试机可用空数组。
+在本机 JSON 配置中加入可选的 firstBuild，并用 --state-root 启动 MCP。下例中的目录应预先存在；templateRoot 指向含 index.html、game/config.txt 和 game/scene/start.txt 的可信本机空白 WebGAL 播放模板。root 专用于隔离首版，应与模板、所有素材源、普通写入状态目录和 Terre 工程目录分开。terreGamesRoots 列出本机 Terre 管理的工程库目录；没有 Terre 工程库的测试机可用空数组。
 
 ```json
 {
