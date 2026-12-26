@@ -784,7 +784,7 @@ function envValueCaseInsensitive(env: NodeJS.ProcessEnv, name: string): string |
   return undefined;
 }
 
-type DirectoryPublisher =
+export type DirectoryPublisher =
   | { kind: 'win32'; command: string }
   | { kind: 'linux'; command: string };
 
@@ -840,7 +840,7 @@ export function directoryPublisherEnv(
   return env;
 }
 
-function directoryPublisher(env: NodeJS.ProcessEnv = process.env): DirectoryPublisher {
+export function directoryPublisher(env: NodeJS.ProcessEnv = process.env): DirectoryPublisher {
   if (process.platform === 'win32') {
     const programFiles = envValueCaseInsensitive(env, 'ProgramFiles')
       ?? envValueCaseInsensitive(env, 'ProgramW6432')
@@ -856,10 +856,10 @@ function directoryPublisher(env: NodeJS.ProcessEnv = process.env): DirectoryPubl
   );
 }
 
-async function publishModelDirectory(
-  publisher: DirectoryPublisher,
+export async function publishDirectoryNoReplace(
   staged: string,
-  context: TargetContext,
+  target: string,
+  publisher: DirectoryPublisher = directoryPublisher(),
 ): Promise<void> {
   // Windows uses Directory.Move; Linux uses renameat2(RENAME_NOREPLACE) via python3.
   // Both refuse an occupied name (empty dir, non-empty dir, file, or symlink), unlike POSIX rename(2)
@@ -872,12 +872,11 @@ async function publishModelDirectory(
     : ['-I', '-c', LINUX_RENAME_NOREPLACE_SCRIPT];
   try {
     await execFileAsync(publisher.command, args, {
-      env: directoryPublisherEnv(process.env, staged, context.target, publisher.kind),
+      env: directoryPublisherEnv(process.env, staged, target, publisher.kind),
       windowsHide: true,
       timeout: 30_000,
     });
   } catch (error) {
-    await assertTargetAbsentInContext(context);
     if (publisher.kind === 'linux') {
       const exitCode = execExitCode(error);
       if (exitCode === 65) {
@@ -896,6 +895,19 @@ async function publishModelDirectory(
       fail('CREATE_ONLY_UNSUPPORTED', 'Install PowerShell 7 in its standard Windows location to import model directories.');
     }
     fail('WRITE_FAILED', 'The staged model directory could not be published.');
+  }
+}
+
+async function publishModelDirectory(
+  publisher: DirectoryPublisher,
+  staged: string,
+  context: TargetContext,
+): Promise<void> {
+  try {
+    await publishDirectoryNoReplace(staged, context.target, publisher);
+  } catch (error) {
+    await assertTargetAbsentInContext(context);
+    throw error;
   }
 }
 

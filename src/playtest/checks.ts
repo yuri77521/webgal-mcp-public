@@ -12,7 +12,8 @@ export const expectations = z.array(z.object({
     visible: z.boolean().default(true),
     asset: z.string().min(1).max(512).optional(),
     x: z.number().min(0).max(1).optional(),
-  }).strict().refine(f => f.visible || (f.asset === undefined && f.x === undefined)))
+    kind: z.enum(['img', 'gif', 'live2d', 'spine', 'character', 'video']).optional(),
+  }).strict().refine(f => f.visible || (f.asset === undefined && f.x === undefined && f.kind === undefined)))
     .max(32).refine(list => new Set(list.map(f => f.id)).size === list.length).optional(),
 }).strict()).min(1).max(MAX_PAGES);
 export type Expected = z.infer<typeof expectations>[number];

@@ -19,6 +19,53 @@ const resultSchema = z.object({
   status: z.literal('complete'),
   operations: z.array(plannedFile.extend({ phase: z.literal('applied') })).min(1).max(WRITE_LIMITS.maxFiles)
 });
+const configSnippetSchema = z.object({
+  configModified: z.literal(false),
+  project: z.object({
+    id: z.string().min(1).max(64),
+    name: z.string().min(1).max(256).optional(),
+    root: z.string().min(1).max(4096),
+    terreUrl: z.string().min(1).max(4096).optional(),
+    terreGameDir: z.string().min(1).max(255).optional(),
+  }).strict(),
+}).strict();
+const terreStateSchema = z.enum(['available', 'unavailable', 'unknown']);
+const terreCheckSchema = z.union([
+  z.object({ checked: z.literal(false), status: z.literal('skipped') }).strict(),
+  z.object({
+    checked: z.literal(true),
+    status: z.enum(['available', 'unavailable']),
+    inspection: z.object({
+      reachable: z.boolean(),
+      connectionStatus: z.enum(['not_configured', 'no_response', 'responded']),
+      compatibility: z.enum(['compatible', 'incompatible', 'unknown']),
+      capabilities: z.object({
+        apiTest: terreStateSchema,
+        openApi: terreStateSchema,
+        readGameAssets: terreStateSchema,
+        preview: terreStateSchema,
+      }).strict(),
+      mappingVerified: z.boolean(),
+      mappingStatus: z.enum(['not_configured', 'unverified', 'mismatch', 'verified']),
+      version: z.literal('unknown'),
+    }).strict().optional(),
+  }).strict(),
+]);
+const handoffSchema = z.object({
+  handoffId: uuid,
+  runId: uuid,
+  snapshotId: uuid,
+  terreGamesRoot: z.string().min(1).max(4096),
+  gameDir: z.string().min(1).max(255),
+  targetPath: z.string().min(1).max(4096),
+  createdAt: z.number().int(),
+  configModified: z.literal(false),
+  verified: z.literal(true),
+  fileCount: z.number().int().min(0),
+  statement: z.string().min(1).max(2048).optional(),
+  configSnippet: configSnippetSchema.optional(),
+  terre: terreCheckSchema.optional(),
+});
 
 async function readReceipt<T>(directory: string, name: string, schema: z.ZodType<T>): Promise<T | undefined> {
   try {
@@ -60,8 +107,17 @@ export async function inspectArchivedBuild(root: string, runId: string) {
       });
     batches.push({ planId, ...(verified ? { batchId: result?.batchId } : {}), verified, paths });
   }
+  const handoffs = [];
+  for (const file of files) {
+    const match = /^handoff-(.+)\.json$/.exec(file);
+    if (!match || !uuid.safeParse(match[1]).success) continue;
+    const receipt = await readReceipt(directory, file, handoffSchema);
+    if (receipt && receipt.handoffId === match[1] && receipt.runId === runId) {
+      handoffs.push(receipt);
+    }
+  }
   return {
-    state: 'archived', requiresUserConfirmation: true, expiresAt: authorization.expiresAt, batches,
+    state: 'archived', requiresUserConfirmation: true, expiresAt: authorization.expiresAt, batches, handoffs,
     reason: '这是上一连接保留的批次回执。verified 表示当时已完成读回，当前文件状态需另行核对。'
   };
 }

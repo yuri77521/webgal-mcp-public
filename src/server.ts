@@ -29,7 +29,7 @@ export function serverInstructions(writeToolsEnabled: boolean, firstBuildEnabled
   return [
     '以下人工交接流程用于本机配置已登记的 Terre 工程：',
     ...(firstBuildEnabled ? [
-      '- Creator 的隔离首版使用独立的 first_build_* 工具。只有用户审核本次新工程范围并明确授权后才调用 first_build_begin。遇到 FIRST_BUILD_CONFIRMATION_REQUIRED 时暂停并请求用户决定，不复用原授权或改用普通写入工具。'
+      '- Creator 的隔离首版使用独立的 first_build_* 工具。只有用户审核本次新工程范围并明确授权后才调用 first_build_begin；Live2D 模型包通过 first_build_import_live2d 分批导入；交付后向 Terre 工程库交接须另行取得用户明确确认并调用 first_build_handoff。遇到 FIRST_BUILD_CONFIRMATION_REQUIRED 时暂停并请求用户决定，不复用原授权或改用普通写入工具。'
     ] : []),
     '1. 排查连接与映射先调用 webgal_status；不要臆测未读取的内容，磁盘读取不代表 Terre 未保存缓冲。',
     '2. 修改或导入前，先用 change_plan 或 live2d_import_plan（不传 sessionId）生成只读草案给用户审阅。',

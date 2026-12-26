@@ -12,7 +12,9 @@ const contentTypes: Record<string, string> = {
   '.gif': 'image/gif', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.avif': 'image/avif',
   '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.wav': 'audio/wav', '.m4a': 'audio/mp4',
   '.mp4': 'video/mp4', '.webm': 'video/webm', '.woff': 'font/woff', '.woff2': 'font/woff2',
-  '.wasm': 'application/wasm'
+  '.wasm': 'application/wasm',
+  '.moc3': 'application/octet-stream', '.moc': 'application/octet-stream',
+  '.mtn': 'text/plain; charset=utf-8'
 };
 
 export interface LocalPreview {

@@ -328,3 +328,285 @@ it.runIf(process.env.WEBGAL_TEST_CHROME === '1')('waits for transitions and tole
     server.close();
   }
 }, 60000);
+
+it.runIf(process.env.WEBGAL_TEST_CHROME === '1')('handles Live2D idle churn, slow background fades, SDK checks, missing moc3, and full-screen coverage', async () => {
+  const server = createServer((req, res) => {
+    const parts = req.url!.split('/');
+    const mode = parts[2];
+    const file = parts.slice(3).join('/');
+    if (file === 'lib/live2d.min.js' || file === 'lib/live2dcubismcore.min.js') {
+      if (mode === 'nonlive2d' || mode === 'missing-sdk') return res.writeHead(404).end();
+      return res.writeHead(200, { 'Content-Type': 'application/javascript' }).end('');
+    }
+    if (file === 'game/figure/hero.moc3') {
+      if (mode === 'missing-moc3') return res.writeHead(404).end();
+      return res.writeHead(200).end('moc');
+    }
+    if (file === 'game/scene/start.txt') {
+      if (mode === 'slow-bg-script') {
+        return res.end('changeBg:bg.png -enterDuration=30000 -next;\nchangeFigure:hero.model3.json -id=lin -next;\n:HELLO;');
+      }
+      if (mode === 'nonlive2d') {
+        return res.end('changeFigure:lin.png -id=lin -next;\n:HELLO;');
+      }
+      return res.end('changeFigure:hero.model3.json -id=lin -next;\n:HELLO;');
+    }
+    if (file === 'game/scene/branch.txt') {
+      return res.end('changeFigure:unused.model3.json -id=mei -next;\n:BRANCH;');
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`
+      <canvas id="live2d" width="320" height="480" style="position:fixed;left:480px;top:0;display:none;pointer-events:none"></canvas>
+      <div id="FullScreenClick" style="position:fixed;inset:0"></div>
+      <div id="textBoxMain"><div><span class="_zhanwei_x" id="0">HELLO</span></div></div>
+      <script>
+        const mode = '${mode}';
+        document.body.style.margin = '0';
+        document.body.style.background = 'white';
+        fetch('lib/live2d.min.js');
+        fetch('lib/live2dcubismcore.min.js');
+        fetch('game/scene/start.txt');
+        if (mode === 'nonlive2d') {
+          fetch('game/scene/branch.txt');
+          window.PIXIapp = {
+            stageWidth: 1280, stageHeight: 720,
+            figureObjects: [{
+              key: 'lin', sourceType: 'img', sourceUrl: './game/figure/lin.png',
+              pixiContainer: { visible: true, worldAlpha: 1, getBounds: () => ({ x: 100, y: 0, width: 200, height: 600 }) },
+            }],
+          };
+        } else if (mode === 'missing-sdk' || mode === 'missing-moc3') {
+          if (mode === 'missing-moc3') fetch('game/figure/hero.moc3');
+          window.PIXIapp = {
+            stageWidth: 1280, stageHeight: 720,
+            figureObjects: [{
+              key: 'lin', sourceType: 'live2d', sourceUrl: './game/figure/hero.model3.json',
+              pixiContainer: { visible: true, worldAlpha: 1, children: [], getBounds: () => ({ x: 0, y: 0, width: 0, height: 0 }) },
+            }],
+          };
+        } else if (mode === 'fullscreen') {
+          const canvas = document.getElementById('live2d');
+          canvas.style.display = 'block';
+          canvas.style.left = '0px';
+          canvas.width = 1280;
+          canvas.height = 720;
+          const ctx = canvas.getContext('2d');
+          let tick = 0;
+          setInterval(() => {
+            ctx.fillStyle = (tick++ % 2 === 0) ? '#2255aa' : '#aa5522';
+            ctx.fillRect(0, 0, 1280, 720);
+          }, 50);
+          window.PIXIapp = {
+            stageWidth: 1280, stageHeight: 720,
+            figureObjects: [{
+              key: 'lin', sourceType: 'live2d', sourceUrl: './game/figure/hero.model3.json',
+              pixiContainer: {
+                visible: true, worldAlpha: 1, children: [{}],
+                getBounds: () => ({ x: 0, y: 0, width: 1280, height: 720 }),
+              },
+            }],
+          };
+        } else {
+          const canvas = document.getElementById('live2d');
+          canvas.style.display = 'block';
+          const ctx = canvas.getContext('2d');
+          let tick = 0;
+          setInterval(() => {
+            ctx.fillStyle = (tick++ % 2 === 0) ? '#114499' : '#994411';
+            ctx.fillRect(0, 0, 320, 480);
+          }, 50);
+          if (mode === 'slow-bg-fade') {
+            document.body.animate([{ background: 'white' }, { background: 'black' }],
+              { duration: 6000, fill: 'forwards' });
+          }
+          window.PIXIapp = {
+            stageWidth: 1280, stageHeight: 720,
+            stageAnimations: mode === 'slow-bg-pixi' ? [{ key: 'bg-main-softin' }] : [],
+            figureObjects: [{
+              key: 'lin', sourceType: 'live2d', sourceUrl: './game/figure/hero.model3.json',
+              pixiContainer: {
+                visible: true, worldAlpha: 1, children: [{}],
+                getBounds: () => ({ x: 480 + 4 * Math.sin(performance.now() / 80), y: 0, width: 320, height: 480 }),
+              },
+            }],
+          };
+        }
+      </script>`);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('port');
+    const run = async (mode: string) => {
+      const url = 'http://127.0.0.1:' + address.port + '/games/' + mode + '/';
+      const result = await promisify(execFile)(process.execPath,
+        ['dist/cli.js', 'playtest', '--url', url, '--pages', '1']).catch(e => {
+          expect(e.code).toBe(1);
+          return { stdout: String(e.stdout) };
+        });
+      return JSON.parse(result.stdout);
+    };
+
+    const idle = await run('idle');
+    expect.soft(idle.ok, 'idle').toBe(true);
+    expect.soft(idle.reviewPages, 'idle reviewPages').toEqual([]);
+    expect.soft(idle.events, 'idle events').toEqual([]);
+
+    for (const bgMode of ['slow-bg-fade', 'slow-bg-pixi', 'slow-bg-script']) {
+      const res = await run(bgMode);
+      expect.soft(res.ok, bgMode).toBe(false);
+      expect.soft(res.stop, bgMode).toBe('stage_unverified');
+    }
+
+    const nonLive2d = await run('nonlive2d');
+    expect.soft(nonLive2d.ok, 'nonlive2d').toBe(true);
+    expect.soft(nonLive2d.events, 'nonlive2d events').toEqual([]);
+
+    const missingSdkStarted = Date.now();
+    const missingSdk = await run('missing-sdk');
+    const missingSdkElapsed = Date.now() - missingSdkStarted;
+    expect.soft(missingSdk.ok, 'missing-sdk').toBe(false);
+    expect.soft(missingSdk.stop, 'missing-sdk stop').toBe('limit');
+    expect.soft(missingSdk.events, 'missing-sdk events').toContainEqual(
+      expect.objectContaining({ page: 0, code: 'LIVE2D_SDK_MISSING', asset: 'lib/live2d.min.js', status: 404, count: 1 }),
+    );
+    expect.soft(missingSdk.events, 'missing-sdk cubism').toContainEqual(
+      expect.objectContaining({ page: 0, code: 'LIVE2D_SDK_MISSING', asset: 'lib/live2dcubismcore.min.js', status: 404, count: 1 }),
+    );
+    expect.soft(missingSdk.pages[0]?.issues, 'missing-sdk issues').toContain('LIVE2D_NOT_RENDERED');
+    expect.soft(missingSdkElapsed, 'missing-sdk fast fail').toBeLessThan(6500);
+
+    const missingMoc3 = await run('missing-moc3');
+    expect.soft(missingMoc3.ok, 'missing-moc3').toBe(false);
+    expect.soft(missingMoc3.events, 'missing-moc3 events').toContainEqual(
+      expect.objectContaining({ code: 'HTTP_ERROR', asset: 'game/figure/hero.moc3', status: 404 }),
+    );
+
+    const fullscreen = await run('fullscreen');
+    expect.soft(fullscreen.ok, 'fullscreen').toBe(true);
+    expect.soft(fullscreen.reviewPages, 'fullscreen reviewPages').toEqual([1]);
+    expect.soft(fullscreen.pages[0]?.stage.review, 'fullscreen review').toContainEqual(
+      { code: 'LIVE2D_BG_UNVERIFIED', ids: ['lin'] },
+    );
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+}, 90000);
+
+it.runIf(process.env.WEBGAL_TEST_CHROME === '1')('handles Spine .json, SDK network errors, single-SDK grace window, and deduplicated SDK event counts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'webgal-live2d-reg-'));
+  const spineExpect = join(dir, 'spine.json');
+  await writeFile(spineExpect, JSON.stringify([
+    { text: 'HELLO', figures: [{ id: 'lin', kind: 'spine', asset: 'hero.json' }] },
+  ]));
+  const server = createServer((req, res) => {
+    const parts = req.url!.split('/');
+    const mode = parts[2];
+    const file = parts.slice(3).join('/');
+    if (file === 'lib/live2d.min.js') {
+      if (mode === 'sdk-netfail') {
+        req.socket.destroy();
+        return;
+      }
+      return res.writeHead(404).end();
+    }
+    if (file === 'lib/live2dcubismcore.min.js') {
+      if (mode === 'cubism2-missing-mounts' || mode === 'cubism2-missing-stuck') {
+        return res.writeHead(200, { 'Content-Type': 'application/javascript' }).end('');
+      }
+      return res.writeHead(404).end();
+    }
+    if (file === 'game/scene/start.txt') {
+      if (mode === 'spine') return res.end('changeFigure:hero.json -id=lin -next;\n:HELLO;');
+      if (mode === 'sdk-netfail') return res.end('changeFigure:lin.png -id=lin -next;\n:HELLO;');
+      return res.end('changeFigure:hero.model3.json -id=lin -next;\n:HELLO;');
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`
+      <div id="FullScreenClick" style="position:fixed;inset:0"></div>
+      <div id="textBoxMain"><div><span class="_zhanwei_x" id="0">HELLO</span></div></div>
+      <script>
+        const mode = '${mode}';
+        document.body.style.background = 'white';
+        fetch('lib/live2d.min.js').catch(() => {});
+        fetch('lib/live2dcubismcore.min.js').catch(() => {});
+        fetch('game/scene/start.txt');
+        if (mode === 'spine') {
+          window.PIXIapp = {
+            stageWidth: 1280, stageHeight: 720,
+            figureObjects: [{
+              key: 'lin', sourceType: 'spine', sourceUrl: './game/figure/hero.json',
+              pixiContainer: { visible: true, worldAlpha: 1, getBounds: () => ({ x: 100, y: 0, width: 200, height: 600 }) },
+            }],
+          };
+        } else if (mode === 'sdk-netfail') {
+          window.PIXIapp = {
+            stageWidth: 1280, stageHeight: 720,
+            figureObjects: [{
+              key: 'lin', sourceType: 'img', sourceUrl: './game/figure/lin.png',
+              pixiContainer: { visible: true, worldAlpha: 1, getBounds: () => ({ x: 100, y: 0, width: 200, height: 600 }) },
+            }],
+          };
+        } else {
+          let mounted = false;
+          if (mode === 'cubism2-missing-mounts') {
+            setTimeout(() => { mounted = true; }, 400);
+          }
+          window.PIXIapp = {
+            stageWidth: 1280, stageHeight: 720,
+            figureObjects: [{
+              key: 'lin', sourceType: 'live2d', sourceUrl: './game/figure/hero.model3.json',
+              pixiContainer: {
+                visible: true, worldAlpha: 1,
+                get children() { return mounted ? [{}] : []; },
+                getBounds: () => mounted ? { x: 400, y: 0, width: 320, height: 480 } : { x: 0, y: 0, width: 0, height: 0 },
+              },
+            }],
+          };
+        }
+      </script>`);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('port');
+    const run = async (mode: string, extraArgs: string[] = ['--pages', '1']) => {
+      const url = 'http://127.0.0.1:' + address.port + '/games/' + mode + '/';
+      const result = await promisify(execFile)(process.execPath,
+        ['dist/cli.js', 'playtest', '--url', url, ...extraArgs]).catch(e => {
+          expect(e.code).toBe(1);
+          return { stdout: String(e.stdout) };
+        });
+      return JSON.parse(result.stdout);
+    };
+
+    const spine = await run('spine', ['--expect', spineExpect]);
+    expect.soft(spine.ok, 'spine ok').toBe(true);
+    expect.soft(spine.events, 'spine events').toEqual([]);
+    expect.soft(spine.pages[0]?.stage.figures[0], 'spine figure').toMatchObject({ id: 'lin', kind: 'spine', asset: 'hero.json' });
+
+    const netfail = await run('sdk-netfail');
+    expect.soft(netfail.ok, 'sdk-netfail ok').toBe(false);
+    expect.soft(netfail.events, 'sdk-netfail events').toContainEqual(
+      expect.objectContaining({ code: 'LOAD_FAILED', asset: 'lib/live2d.min.js' }),
+    );
+
+    const mounted = await run('cubism2-missing-mounts');
+    expect.soft(mounted.pages[0]?.stage.figures[0], 'cubism2 mounted figure').toMatchObject({ id: 'lin', kind: 'live2d', loaded: true });
+    expect.soft(mounted.pages[0]?.issues, 'cubism2 mounted issues').not.toContain('LIVE2D_NOT_RENDERED');
+    expect.soft(mounted.events.filter((e: { code: string }) => e.code === 'LIVE2D_SDK_MISSING'), 'cubism2 mounted sdk count')
+      .toEqual([expect.objectContaining({ page: 0, code: 'LIVE2D_SDK_MISSING', asset: 'lib/live2d.min.js', status: 404, count: 1 })]);
+
+    const stuck = await run('cubism2-missing-stuck');
+    expect.soft(stuck.ok, 'cubism2 stuck ok').toBe(false);
+    expect.soft(stuck.stop, 'cubism2 stuck stop').toBe('limit');
+    expect.soft(stuck.pages[0]?.issues, 'cubism2 stuck issues').toContain('LIVE2D_NOT_RENDERED');
+    expect.soft(stuck.events.filter((e: { code: string }) => e.code === 'LIVE2D_SDK_MISSING'), 'cubism2 stuck sdk count')
+      .toEqual([expect.objectContaining({ page: 0, code: 'LIVE2D_SDK_MISSING', asset: 'lib/live2d.min.js', status: 404, count: 1 })]);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 90000);
