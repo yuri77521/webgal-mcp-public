@@ -97,9 +97,11 @@ Doctor 输出 JSON，不修改配置或工程。未指定配置时不会自动�
 ```powershell
 node dist/cli.js playtest --url "http://127.0.0.1:3001/games/my-game/" --pages 3 --screenshots
 node dist/cli.js playtest --url "http://127.0.0.1:3001/games/my-game/" --expect ./pages.local.json --choices 1,2
+node dist/cli.js playtest --url "http://127.0.0.1:3001/games/my-game/" --scene ch2.txt --line 4 --vars ./vars.local.json --expect ./pages.local.json
+node dist/cli.js playtest --url "http://127.0.0.1:3001/games/my-game/" --routes ./routes.local.json --screenshots
 ```
 
-只选一种模式。第一条从新游戏开始观察 3 个对话页。第二条逐页核对 UTF-8 JSON 数组，示例如下。
+只选一种运行模式：单路线模式可从新游戏观察 1–50 页（`--pages`），或逐页核对 UTF-8 JSON 数组（`--expect`），也可配合 `--scene <路径> --line <1..1000000>`（及可选 `--vars <json>`，仅可与 `--scene`/`--line` 同用）通过本机内存中的 WebGAL 4.6.7 `preview-sync` 宿主直跳目标行并跳过标题界面；多路线批量模式 `--routes <json>` 与 `--pages`/`--expect`/`--recheck`/`--choices`/`--scene`/`--line`/`--vars` 互斥，最多 16 条路线，共享同一个 Chrome 浏览器进程并按路线使用全新上下文顺序执行（汇总输出 `{ ok, summary: { total, passed, failed }, routes }`）。`--vars` 与 `--routes` 文件上限分别为 64 KiB 与 256 KiB。`--expect` 数组示例如下。
 
 ```json
 [
@@ -135,9 +137,10 @@ node dist/cli.js playtest --url "http://127.0.0.1:3001/games/my-game/" --expect 
 - `id` 是引擎中的立绘对象 ID，姓名另行比对。默认要求在场，`visible: false` 要求退场。素材相对 `game/figure/`，`x` 是包围框中心相对画面宽度的位置，允许正负 0.05 偏差；可选指定 `kind`（如 `"live2d"`，不匹配时报 `KIND_MISMATCH`）。Live2D 容器未渲染出模型时报 `LIVE2D_NOT_RENDERED`，且在 `--recheck` 中不会把原有立绘问题误判为已修复。无法取得立绘数据时，有立绘断言的页面会失败。WebGAL 4.6.7 未通过 `window.PIXIapp` 暴露当前 Live2D `motion`/`expression`，动作与表情仍须结合 `scene_validate` 与截图人工确认。
 - 每页在内存里采样截图上方 68% 的画面。RGB 三通道均不超过 12 的采样点占比达到 98% 时视为近黑。仅在指定 `--screenshots` 时保存图片。
 - `stage.review` 记录未明确预期的退场、素材切换、立绘中心跨页位移超过画面宽或高的 25%、疑似黑屏、越界或遮挡风险，以及 Live2D 遮罩覆盖超过 90% 上半舞台时的 `LIVE2D_BG_UNVERIFIED`。包围框超过 35% 位于画面外，或两框在画面内的交集大于较小可见框的 65%，会提示复核。透明留白、运镜、表情差分和有意转场都可能触发提示。提示不改变退出码，`ok` 只表示自动断言与本次请求检查通过。
-- `pages[].source` 按完整正文匹配浏览器加载的场景（最多 64 份，每份 1 MiB，总共 4 MiB）。从 `start.txt` 出发的纯线性静态对白标为 `unique` + `linear-prefix`；经确定性 `changeScene`、`callScene`/`return`、`jumpLabel` 或显式 `--choices` 路线追踪对齐的跨场景对白标为 `unique` + `traced-route`（`choicesTaken` 记录实际点击项；遇 `--choices` 越界或禁用分别停为 `choice_out_of_range` / `choice_disabled`）。它不是引擎指令跟踪；遇到动态对白、`-when=` 条件、条件选项或预加载候选时，`unverified` 仅供手工查找。输出文件、原始字节 SHA-256、从 1 开始的行号和最近的演出指令候选。重复句、动态文本、预加载和版本变化可能导致 `ambiguous`、`unmatched` 或 `incomplete`。这些状态需人工核对。
+- `pages[].source` 按完整正文匹配浏览器加载的场景（最多 64 份，每份 1 MiB，总共 4 MiB）。从 `start.txt` 出发的纯线性静态对白标为 `unique` + `linear-prefix`；经确定性 `changeScene`、`callScene`/`return`、`jumpLabel` 或显式 `--choices` 路线追踪对齐的跨场景对白标为 `unique` + `traced-route`（`choicesTaken` 记录实际点击项；遇 `--choices` 越界或禁用分别停为 `choice_out_of_range` / `choice_disabled`）；经 `--scene` + `--line`（及可选 `--vars`）直跳对齐的对白标为 `unique` + `direct-jump`（报告附加 `jump` 实测信息与 `warnings`，明确直跳会重置前置场景 `GameVar`，除非通过 `--vars` 提供，且不证明从 `start.txt` 完整可达；本机 `preview-sync` 宿主单条 WebSocket 快照消息上限 512 KiB，且受 WebGAL 4.6.7 内置约 500 毫秒快速预览超时限制；宿主仅在收到命令 ACK 后接受 `stage.snapshot.updated`，收到 `kind: "error"`、未就绪、超时或未到达目标行分别停为 `sync_incomplete` / `sync_unsupported` / `sync_timeout` / `sync_incomplete`）。它不是引擎指令跟踪；遇到动态对白、`-when=` 条件、条件选项或预加载候选时，`unverified` 仅供手工查找。输出文件、原始字节 SHA-256、从 1 开始的行号和最近的演出指令候选。重复句、动态文本、预加载和版本变化可能导致 `ambiguous`、`unmatched` 或 `incomplete`。这些状态需人工核对。
 - 每页可附加 `bgm` 预期（相对 `game/bgm/` 路径，空字符串 `""` 要求静音，省略跳过）。实测取自 `<audio id="currentBgm">` 的 `src` 属性：同源 `http(s)` URL 及 `/game/bgm/...`、`/games/<dir>/game/bgm/...`、`./game/bgm/...`、`game/bgm/...` 路径都会解析并 URI 解码为相对 `game/bgm/` 的路径；空或纯空白 `src` 归一化为 `""`；不符时报 `BGM_MISMATCH`，元素缺失、跨域 URL 或存在播放错误（`el.error !== null`）时返回 `null` 并报 `BGM_UNVERIFIED`。
-- 将第一次 `--expect` 输出的 JSON 保存在工程外。修改后用新预览地址、相同的预期（及相同的 `--choices`）和 `--recheck` 复验。报告中的 `resolved`、`remaining`、`added`、`unverified` 分别是已消失、仍存在、新出现和无法复核的页面断言。跨报告先核对两次定位证据、场景与行号，再比对页码、问题码和立绘 ID。演出复验还需正文和姓名一致。插页、定位不明或旧报告缺少顺序证据时，原问题列为 `unverified`，复验不通过。网络错误、复核提示和未覆盖页面另查。预期相同不能证明两个预览属于同一工程，请先核对工程身份和路线。
+- 每页可附加 `vocal` 预期（相对 `game/vocal/` 路径，空字符串 `""` 要求无新配音，省略跳过断言）。实测取自 `#currentVocal` 的原始 `src` 属性（页面存在 `#currentVocal` 或设置 `vocal` 预期时会写入 `stage.vocal`）。WebGAL 4.6.7 在翻到静音句时可能保留上一句的 `#currentVocal.src`：验收器监听 `#currentVocal` 的 `play` 事件（可捕获浏览器缓存内的同文件重播）并仅按 `resourceType === "media"` 记录精确匹配的 `game/vocal/` 资源请求（排除 `playEffect` 其他音档与 `<link rel="prefetch">`）。当未在本页触发 `#currentVocal` 播放或同文件 `media` 请求且 `src` 与上一页一致时，标记 `stage.vocalCarriedOver: true`，此时 `vocal: ""` 视为通过；若本页重新播放或发起了匹配的新语音请求但预期静音或曲目不符，则报 `VOCAL_MISMATCH`；元素缺失、跨域 URL 或播放错误（先于错误检查空 `src`）时报 `VOCAL_UNVERIFIED`。
+- 将第一次 `--expect` 输出的 JSON 保存在工程外。修改后用新预览地址、相同的预期（以及相同的 `--choices`、`--scene`/`--line` 与 `--vars`）和 `--recheck` 复验。报告中的 `resolved`、`remaining`、`added`、`unverified` 分别是已消失、仍存在、新出现和无法复核的页面断言。跨报告先核对两次定位证据（`linear-prefix`、`traced-route` 或 `direct-jump` 须同种匹配，不得混用）、场景与行号，再比对页码、问题码和立绘 ID。`BGM_MISMATCH` / `VOCAL_MISMATCH` 复验时若新报告变为 `BGM_UNVERIFIED` / `VOCAL_UNVERIFIED`，则保持 `unverified`。演出复验还需正文和姓名一致。插页、定位不明或旧报告缺少顺序证据时，原问题列为 `unverified`，复验不通过。网络错误、复核提示和未覆盖页面另查。预期相同不能证明两个预览属于同一工程，请先核对工程身份和路线。
 
 ```powershell
 node dist/cli.js playtest --url "http://127.0.0.1:3001/games/my-game/" --expect ./pages.local.json --recheck ./before.local.json --screenshots
@@ -179,13 +182,13 @@ CLI 通过 stdio（标准输入输出）与客户端通信。直接在终端启�
 | `project_list` | 只列本地配置登记的工程 |
 | `project_inspect` | 工程类型、入口、配置摘要、Terre 映射核对 |
 | `project_scan` | 检查已保存场景中的本机引用与静态警告（未知参数、异常音档、`changeFigureDiff` 变换重置风险），报告缺失项、未验证项和扫描范围；可选 `includeInfo: true` 显示 `REFERENCE_NONE` |
-| `branch_analyze` | 静态分析全工程分支控制流、可达性、多结局（`end` 与最小选择深度）、死路、无条件死循环、缺失场景/标签目标，以及变量读写流（`VAR_UNDEFINED` 拼写建议与 `VAR_UNUSED`）；只读有界，可选 `includeGraph: true` |
+| `branch_analyze` | 静态分析全工程分支控制流、可达性、多结局（`end` 与最小选择深度）、死路、无条件死循环、缺失场景/标签目标，以及变量读写流（`VAR_UNDEFINED` 拼写建议与 `VAR_UNUSED`）；只读有界，可选 `includeGraph: true` 与 `includeRoutes: true`（输出 `routes` 与 `routesTruncated`，生成通往结局/死路的确定性选择路线） |
 | `scene_list` | 递归列出场景并分页；返回路径相对于 `game/scene` |
 | `scene_read` | UTF-8 原文、原始字节 SHA-256、BOM 和换行信息 |
 | `scene_validate` | 解析磁盘或候选文本，检查静态引用、未知选项参数（`UNKNOWN_OPTION_FLAG`）、音档标头/体积极小异常（`INVALID_AUDIO_HEADER` / `SUSPICIOUSLY_SMALL_AUDIO`）与 `changeFigureDiff` 风险（`FIGURE_DIFF_TRANSFORM_RESET_RISK`）；默认省略 `REFERENCE_NONE`，传 `includeInfo: true` 可查看 |
-| `asset_list` | 列出背景、立绘、BGM、语音、视频、动画目录的既有文件元数据 |
-| `asset_inspect` | 只读查询最多 32 个本机工程（`projectId` + `kind`）或素材源（`sourceId`）文件元数据：大小、SHA-256、PNG/JPEG/WebP 尺寸、PNG 非透明 `contentBBox`/`heightRatio`（可选 `computeAlphaBBox`，默认 `true`），以及 OGG(Vorbis/Opus)/WAV/FLAC/MP3 时长 `durationSec` |
-| `asset_unused` | 跨已保存场景、`game/config.txt` 及已引用 Live2D 模型包检查未被引用的本机媒体素材（只读、有界：`maxItems: 100`、`maxHashedBytes: 128 MiB`、`maxSingleFileBytes: 100 MiB`、`timeMs: 5000`）；删除前先核对 `coverage` |
+| `asset_list` | 列出背景、立绘、BGM、语音、视频、动画目录的既有文件元数据；每项同时返回 `relativePath` |
+| `asset_inspect` | 只读查询最多 32 个本机工程（`projectId` + `kind`）或素材源（`sourceId`）文件元数据（支持传入 `relativePath` 或自动规范化 `game/<kind>/` 前缀）：大小、SHA-256、PNG/JPEG/WebP 尺寸、PNG 非透明 `contentBBox`/`heightRatio`（可选 `computeAlphaBBox`，默认 `true`），以及 OGG(Vorbis/Opus)/WAV/FLAC/MP3 时长 `durationSec` |
+| `asset_unused` | 跨已保存场景、`game/config.txt` 及已引用 Live2D 模型包检查未被引用的本机媒体素材（只读、有界：`maxItems: 100`、`maxHashedBytes: 128 MiB`、`maxSingleFileBytes: 100 MiB`、`timeMs: 5000`）；每项含 `relativePath`，支持 `cursor`/`limit` 分页；删除前先核对 `coverage` |
 | `live2d_model_discover` | 在登记的素材目录内查找模型入口，比较候选及缺失的基础文件 |
 | `live2d_model_inspect` | 按入口内容检查 Cubism 2 或标准 `.model3.json` 的依赖，区分动作组、组内成员和表情 |
 | `live2d_model_entries` | 按动作、表情或依赖分页，返回原名、登记状态、播放文件和内容指纹 |

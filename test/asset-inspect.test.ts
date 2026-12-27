@@ -742,4 +742,71 @@ describe('inspectAssets', () => {
       contentBBoxSkippedReason: 'DECODE_FAILED'
     });
   });
+
+  it('accepts matching game/<kind>/ prefix and normalizes ./ and backslashes in project mode, while rejecting mismatched game/<otherDir>/', async () => {
+    const { projectRoot, config } = await createFixtureEnv();
+    const figBytes = makeOpaqueRgbPng(12, 24);
+    await writeFile(path.join(projectRoot, 'game', 'figure', 'stand.png'), figBytes);
+
+    const report = await inspectAssets(config, {
+      projectId: 'proj1',
+      items: [
+        { kind: 'figure', path: 'game/figure/stand.png' },
+        { kind: 'figure', path: './game/figure/stand.png' },
+        { kind: 'figure', path: 'game\\figure\\stand.png' },
+        { kind: 'figure', path: './stand.png' },
+      ]
+    });
+
+    for (const item of report.items) {
+      expect(item).toMatchObject({
+        path: 'game/figure/stand.png',
+        kind: 'figure',
+        exists: true,
+        bytes: figBytes.length,
+        format: 'png',
+        width: 12,
+        height: 24,
+      });
+    }
+
+    await expect(inspectAssets(config, {
+      projectId: 'proj1',
+      items: [{ kind: 'figure', path: 'game/vocal/a.ogg' }]
+    })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+
+    await expect(inspectAssets(config, {
+      projectId: 'proj1',
+      items: [{ kind: 'background', path: 'game/scene/start.txt' }]
+    })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+
+    await expect(inspectAssets(config, {
+      projectId: 'proj1',
+      items: [{ kind: 'figure', path: 'game/figure' }]
+    })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+
+    if (process.platform === 'win32') {
+      const upperReport = await inspectAssets(config, {
+        projectId: 'proj1',
+        items: [{ kind: 'figure', path: 'GAME/FIGURE/stand.png' }]
+      });
+      expect(upperReport.items[0]).toMatchObject({
+        path: 'game/figure/stand.png',
+        kind: 'figure',
+        exists: true,
+        bytes: figBytes.length,
+        format: 'png',
+      });
+
+      await expect(inspectAssets(config, {
+        projectId: 'proj1',
+        items: [{ kind: 'figure', path: 'GAME/VOCAL/a.ogg' }]
+      })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+
+      await expect(inspectAssets(config, {
+        projectId: 'proj1',
+        items: [{ kind: 'figure', path: 'GAME/FIGURE' }]
+      })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    }
+  });
 });

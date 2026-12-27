@@ -59,6 +59,16 @@ export interface AssetInspectReport {
 }
 
 const MEDIA_KIND_SET = new Set<string>(ASSET_MEDIA_KINDS);
+const KNOWN_GAME_ASSET_DIRS = new Set<string>([
+  'background',
+  'figure',
+  'bgm',
+  'vocal',
+  'video',
+  'animation',
+  'scene',
+  'tex',
+]);
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const VORBIS_ID_HEADER = Buffer.from('\x01vorbis', 'latin1');
 const OPUS_ID_HEADER = Buffer.from('OpusHead', 'ascii');
@@ -1166,8 +1176,6 @@ export async function inspectAssets(
     if (typeof item.path !== 'string' || item.path === '') {
       throw new AppError('PATH_INVALID', 'Each item path must be a non-empty relative path.');
     }
-    const validatedItemPath = validateRelativePath(item.path);
-
     let relativePath: string;
     let echoedKind: AssetMediaKind | undefined;
 
@@ -1175,9 +1183,38 @@ export async function inspectAssets(
       if (!isMediaKind(item.kind)) {
         throw new AppError('INVALID_ARGUMENT', 'kind is required and must be a valid media kind in project mode.');
       }
+      let normalizedInput = item.path.replaceAll('\\', '/');
+      while (normalizedInput.startsWith('./')) {
+        normalizedInput = normalizedInput.slice(2);
+      }
+      if (normalizedInput === '') {
+        throw new AppError('PATH_INVALID', 'Each item path must be a non-empty relative path.');
+      }
+      const validatedItemPath = validateRelativePath(normalizedInput);
+      const segments = validatedItemPath.split('/');
+      let assetRelativePath = validatedItemPath;
+      const seg0 = casefoldForPlatform(segments[0]);
+      const seg1 = segments.length >= 2 ? casefoldForPlatform(segments[1]) : '';
+      if (segments.length >= 2 && seg0 === 'game' && KNOWN_GAME_ASSET_DIRS.has(seg1)) {
+        if (seg1 === casefoldForPlatform(item.kind)) {
+          if (segments.length < 3) {
+            throw new AppError(
+              'INVALID_ARGUMENT',
+              `Asset path "${validatedItemPath}" is missing a file name after game/${item.kind}/.`
+            );
+          }
+          assetRelativePath = segments.slice(2).join('/');
+        } else {
+          throw new AppError(
+            'INVALID_ARGUMENT',
+            `Asset path "${validatedItemPath}" belongs to game/${segments[1]}/, which does not match kind "${item.kind}".`
+          );
+        }
+      }
       echoedKind = item.kind;
-      relativePath = `game/${item.kind}/${validatedItemPath}`;
+      relativePath = `game/${item.kind}/${assetRelativePath}`;
     } else {
+      const validatedItemPath = validateRelativePath(item.path);
       if (item.kind !== undefined) {
         if (!isMediaKind(item.kind)) {
           throw new AppError('INVALID_ARGUMENT', 'kind must be a valid media kind when provided.');

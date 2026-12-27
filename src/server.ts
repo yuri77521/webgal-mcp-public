@@ -3,7 +3,7 @@ import * as z from 'zod/v4';
 import packageInfo from '../package.json' with { type: 'json' };
 import { publicError, AppError } from './errors.js';
 import type { RootIssue } from './config.js';
-import { ReadService, ASSET_DIRS } from './service.js';
+import { ReadService, ASSET_DIRS, UNUSED_ASSET_LIMITS } from './service.js';
 import { ASSET_INSPECT_LIMITS } from './asset-inspect.js';
 import { ASSET_MEDIA_KINDS } from './references.js';
 import { PROJECT_SCAN_LIMITS } from './project-scan.js';
@@ -110,19 +110,21 @@ export function createServer(config: AppConfig, options: WriteToolOptions & { is
       entryScene: relativePath.optional().describe('Entry scene relative to game/scene (default: start.txt).'),
       limit: z.number().int().min(1).max(BRANCH_ANALYZE_LIMITS.scenes).optional(),
       includeGraph: z.boolean().optional().describe('Include compact scene-to-scene edge list (default: false).'),
+      includeRoutes: z.boolean().optional().describe('Synthesize bounded deterministic choice routes to endings and dead ends (default: false).'),
     }).strict(),
     annotations,
   }, args => result(() => service.branchAnalyze(args.projectId, {
     entryScene: args.entryScene,
     limit: args.limit,
     includeGraph: args.includeGraph,
+    includeRoutes: args.includeRoutes,
   })));
   server.registerTool('scene_list', { description: 'List .txt scenes recursively, with paths relative to game/scene and bounded pagination.', inputSchema: z.object({ projectId, ...paging }).strict(), annotations }, args => result(() => service.scenes(args.projectId, args)));
   server.registerTool('scene_read', { description: 'Read a UTF-8 scene from disk with raw-byte SHA-256 revision and newline metadata. It may differ from unsaved Terre content.', inputSchema: z.object({ projectId, path: relativePath }).strict(), annotations }, args => result(() => service.scene(args.projectId, args.path)));
   server.registerTool('scene_validate', { description: 'Analyze scene syntax, option flags, audio headers, and static references without executing scripts or fetching resources. Dynamic references remain unresolved.', inputSchema: z.object({ projectId, path: relativePath, candidateText: z.string().max(LIMITS.textBytes).optional(), includeInfo: z.boolean().optional() }).strict(), annotations }, args => result(() => service.validate(args.projectId, args.path, args.candidateText, args.includeInfo)));
-  server.registerTool('asset_list', { description: 'List existing assets in known game asset directories; no import, overwrite or download.', inputSchema: z.object({ projectId, kind: z.enum(Object.keys(ASSET_DIRS) as [keyof typeof ASSET_DIRS, ...(keyof typeof ASSET_DIRS)[]]).optional(), ...paging }).strict(), annotations }, args => result(() => service.assets(args.projectId, args.kind, args)));
+  server.registerTool('asset_list', { description: 'List existing assets in known game asset directories; returns path, relativePath (relative to game/<kind>/), and kind. No import, overwrite or download.', inputSchema: z.object({ projectId, kind: z.enum(Object.keys(ASSET_DIRS) as [keyof typeof ASSET_DIRS, ...(keyof typeof ASSET_DIRS)[]]).optional(), ...paging }).strict(), annotations }, args => result(() => service.assets(args.projectId, args.kind, args)));
   server.registerTool('asset_inspect', {
-    description: 'Inspect up to 32 local media assets from an authorized project (projectId + item kind) or asset source (sourceId). Reports size, SHA-256, image dimensions, PNG non-transparent contentBBox/heightRatio, and audio duration without external binaries.',
+    description: 'Inspect up to 32 local media assets from an authorized project (projectId + item kind; accepts relativePath or game/<kind>/... matching kind) or asset source (sourceId). Reports size, SHA-256, image dimensions, PNG non-transparent contentBBox/heightRatio, and audio duration without external binaries.',
     inputSchema: z.object({
       projectId: projectId.optional(),
       sourceId: projectId.optional(),
@@ -135,14 +137,21 @@ export function createServer(config: AppConfig, options: WriteToolOptions & { is
     annotations,
   }, args => result(() => service.inspectAssets(args)));
   server.registerTool('asset_unused', {
-    description: 'Report unreferenced local media assets (background, figure, bgm, vocal, video) across saved scenes, game/config.txt, and referenced Live2D packages. Read-only and bounded; check coverage before deleting anything.',
+    description: 'Report unreferenced local media assets (background, figure, bgm, vocal, video) across saved scenes, game/config.txt, and referenced Live2D packages. Read-only and bounded; check hasMore/nextCursor for pagination and coverage before deleting anything.',
     inputSchema: z.object({
       projectId,
       kinds: z.array(z.enum(ASSET_MEDIA_KINDS)).min(1).max(ASSET_MEDIA_KINDS.length).optional(),
       prefix: z.string().min(1).max(1024).optional(),
+      cursor: z.string().min(1).max(1024).optional().describe('Opaque snapshot-bound pagination cursor from a previous nextCursor response.'),
+      limit: z.number().int().min(1).max(UNUSED_ASSET_LIMITS.maxItems).optional().describe(`Maximum unused items to return per page (1-${UNUSED_ASSET_LIMITS.maxItems}, default: ${UNUSED_ASSET_LIMITS.maxItems}).`),
     }).strict(),
     annotations,
-  }, args => result(() => service.unusedAssets(args.projectId, { kinds: args.kinds, prefix: args.prefix })));
+  }, args => result(() => service.unusedAssets(args.projectId, {
+    kinds: args.kinds,
+    prefix: args.prefix,
+    cursor: args.cursor,
+    limit: args.limit,
+  })));
   server.registerTool('live2d_model_discover', {
     description: 'Discover Cubism 2 model.json and Cubism 3 .model3.json candidates in one registered source or project figure directory. Reports format, static status, and bounded item counts without loading Cubism or running the game.',
     inputSchema: z.object({

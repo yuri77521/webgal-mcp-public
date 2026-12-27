@@ -49,6 +49,31 @@ it('rejects invalid page limits before launching Chrome', () => {
   expect(result.stdout.length).toBe(0);
 });
 
+it('rejects invalid --scene/--line/--vars/--routes combinations before launching Chrome', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'webgal-cli-args-'));
+  const varsPath = join(dir, 'vars.json');
+  const routesPath = join(dir, 'routes.json');
+  await writeFile(varsPath, JSON.stringify({ flag: 1 }));
+  await writeFile(routesPath, JSON.stringify([{ pages: 1 }]));
+  try {
+    const cases = [
+      ['--scene', 'ch2.txt', '--pages', '1'],
+      ['--line', '4', '--pages', '1'],
+      ['--vars', varsPath, '--pages', '1'],
+      ['--routes', routesPath, '--pages', '1'],
+      ['--routes', routesPath, '--choices', '1'],
+      ['--routes', routesPath, '--scene', 'ch2.txt', '--line', '4'],
+    ];
+    for (const extra of cases) {
+      const result = spawnSync(process.execPath, ['dist/cli.js', 'playtest', '--url', 'http://localhost:5000/', ...extra]);
+      expect.soft(result.status, extra.join(' ')).toBe(2);
+      expect.soft(result.stdout.length, extra.join(' ')).toBe(0);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it.runIf(process.env.WEBGAL_TEST_CHROME === '1')('drives a local stage, stops at choices and blocks redirects', async () => {
   const seen: string[] = [];
   const server = createServer((req, res) => {
@@ -985,3 +1010,350 @@ it.runIf(process.env.WEBGAL_TEST_CHROME === '1')('tightens readChoices selector,
     server.close();
   }
 }, 30000);
+
+it.runIf(process.env.WEBGAL_TEST_CHROME === '1')('supports direct jump (--scene/--line/--vars), --recheck, sync_timeout, and sync_incomplete in Chrome', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'webgal-direct-jump-'));
+  const varsPath = join(dir, 'vars.json');
+  const expectPath = join(dir, 'expect.json');
+  const priorPath = join(dir, 'prior.json');
+  await writeFile(varsPath, JSON.stringify([{ key: 'flag', value: 'ok' }]));
+  await writeFile(expectPath, JSON.stringify([
+    { text: '跳轉成功:ok', speaker: '林' },
+    { text: '下一句', speaker: '林' },
+  ]));
+
+  const server = createServer((req, res) => {
+    const reqPath = (req.url ?? '/').split('?')[0];
+    if (reqPath.endsWith('/game/scene/start.txt')) {
+      return res.end('林:標題開場;\n');
+    }
+    if (reqPath.endsWith('/game/scene/ch2.txt')) {
+      return res.end('林:line1;\n林:line2;\n林:line3;\n林:跳轉成功:ok;\n林:下一句;\n');
+    }
+    const mode = reqPath.split('/')[2] || 'ok';
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`
+      <style>body { margin: 0; background: white; }</style>
+      <div class="title-enter-container__center-text" style="position:fixed;left:10px;top:10px">Enter</div>
+      <div class="_langWrapper_test" id="langModal" style="position:fixed;inset:0;z-index:20;display:${mode === 'ok' ? 'flex' : 'none'};align-items:center;justify-content:center;background:rgba(0,0,0,0.4)">
+        <div class="_langSelect_test" style="padding:16px;background:#fff"><span onclick="document.getElementById('langModal').style.display='none'">简体中文</span></div>
+      </div>
+      <div id="FullScreenClick" style="position:fixed;inset:0;display:none"></div>
+      <div id="textBoxMain" style="display:none">
+        <div><span class="_zhanwei_x showname">林</span></div>
+        <div><span id="0" class="_zhanwei_x"></span></div>
+      </div>
+      <script>
+        const mode = '${mode}';
+        const glyph = document.getElementById('0');
+        const box = document.getElementById('textBoxMain');
+        const click = document.getElementById('FullScreenClick');
+        fetch('game/scene/start.txt');
+        const ws = new WebSocket('ws://' + location.host + '/api/webgalsync', 'webgal-editor-preview-sync.v1');
+        ws.onopen = () => {
+          ws.send(JSON.stringify({ kind: 'request', type: 'session.register-preview', requestId: 'reg-1', payload: {} }));
+        };
+        ws.onmessage = ev => {
+          const msg = JSON.parse(ev.data);
+          if (msg.kind === 'response' && msg.type === 'session.register-preview') {
+            ws.send(JSON.stringify({ kind: 'event', type: 'preview.ready.updated', payload: { ready: true } }));
+            return;
+          }
+          if (msg.kind === 'request' && msg.type === 'preview.command.sync-scene') {
+            if (mode === 'error-response') {
+              ws.send(JSON.stringify({
+                kind: 'error',
+                type: 'preview.command.sync-scene',
+                requestId: msg.requestId,
+                payload: { message: 'sync rejected' },
+              }));
+              return;
+            }
+            if (mode === 'stale-pre-ack') {
+              // Emit a stale initial snapshot AFTER sync-scene is dispatched but BEFORE ACK.
+              ws.send(JSON.stringify({
+                kind: 'event',
+                type: 'stage.snapshot.updated',
+                payload: { sceneName: 'start.txt', sentenceId: 0 },
+              }));
+            }
+            ws.send(JSON.stringify({ kind: 'response', type: 'preview.command.sync-scene', requestId: msg.requestId, payload: {} }));
+            if (mode === 'timeout') {
+              ws.send(JSON.stringify({
+                kind: 'event',
+                type: 'preview.event.fast-preview-timeout',
+                payload: { sceneName: msg.payload.sceneName, sentenceId: msg.payload.sentenceId, elapsedMs: 120 },
+              }));
+              return;
+            }
+            fetch('game/scene/' + msg.payload.sceneName).then(() => {
+              const flagVar = (msg.payload.debugVariables || []).find(v => v.key === 'flag');
+              const suffix = flagVar ? flagVar.value : 'missing';
+              document.querySelector('.title-enter-container__center-text').style.display = 'none';
+              box.style.display = 'block';
+              click.style.display = 'block';
+              if (mode === 'incomplete') {
+                glyph.textContent = 'line2';
+                ws.send(JSON.stringify({
+                  kind: 'event',
+                  type: 'stage.snapshot.updated',
+                  payload: { sceneName: 'ch2.txt', sentenceId: 2 },
+                }));
+                return;
+              }
+              glyph.textContent = '跳轉成功:' + suffix;
+              click.onclick = () => { glyph.textContent = '下一句'; };
+              ws.send(JSON.stringify({
+                kind: 'event',
+                type: 'stage.snapshot.updated',
+                payload: { sceneName: 'ch2.txt', sentenceId: 4 },
+              }));
+            });
+          }
+        };
+      </script>`);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('port');
+    const run = (mode: string, extra: string[]) => promisify(execFile)(
+      process.execPath,
+      ['dist/cli.js', 'playtest', '--url', `http://127.0.0.1:${address.port}/games/${mode}/`, ...extra],
+    ).catch(e => ({ code: e.code, stdout: String(e.stdout), stderr: String(e.stderr) }));
+
+    const okRes = await run('ok', ['--scene', 'ch2.txt', '--line', '4', '--vars', varsPath, '--expect', expectPath]);
+    const okReport = JSON.parse(okRes.stdout);
+    expect(okReport.ok, okRes.stdout).toBe(true);
+    expect(okReport.stop).toBe('limit');
+    expect(okReport.jump).toEqual({ scene: 'ch2.txt', line: 4, settledScene: 'ch2.txt', settledLine: 4 });
+    expect(okReport.warnings).toEqual([
+      'Direct jump resets prior-scene GameVar unless supplied via --vars; evidence "direct-jump" does not prove full-game reachability from start.txt.',
+    ]);
+    expect(okReport.pages[0].source).toMatchObject({ status: 'unique', evidence: 'direct-jump', candidates: [{ path: 'ch2.txt', line: 4 }] });
+    expect(okReport.pages[1].source).toMatchObject({ status: 'unique', evidence: 'direct-jump', candidates: [{ path: 'ch2.txt', line: 5 }] });
+
+    await writeFile(priorPath, okRes.stdout);
+    const recheckRes = await run('ok', ['--scene', 'ch2.txt', '--line', '4', '--vars', varsPath, '--expect', expectPath, '--recheck', priorPath]);
+    const recheckReport = JSON.parse(recheckRes.stdout);
+    expect(recheckReport.ok).toBe(true);
+    expect(recheckReport.recheck).toEqual({ resolved: [], remaining: [], added: [], unverified: [] });
+
+    const timeoutRes = await run('timeout', ['--scene', 'ch2.txt', '--line', '4', '--vars', varsPath, '--expect', expectPath]);
+    const timeoutReport = JSON.parse(timeoutRes.stdout);
+    expect(timeoutReport.ok).toBe(false);
+    expect(timeoutReport.stop).toBe('sync_timeout');
+
+    const incompleteRes = await run('incomplete', ['--scene', 'ch2.txt', '--line', '4', '--vars', varsPath, '--expect', expectPath]);
+    const incompleteReport = JSON.parse(incompleteRes.stdout);
+    expect(incompleteReport.ok).toBe(false);
+    expect(incompleteReport.stop).toBe('sync_incomplete');
+
+    const staleRes = await run('stale-pre-ack', ['--scene', 'ch2.txt', '--line', '4', '--vars', varsPath, '--expect', expectPath]);
+    const staleReport = JSON.parse(staleRes.stdout);
+    expect(staleReport.ok, staleRes.stdout).toBe(true);
+    expect(staleReport.stop).toBe('limit');
+    expect(staleReport.jump).toEqual({ scene: 'ch2.txt', line: 4, settledScene: 'ch2.txt', settledLine: 4 });
+
+    const errorStarted = Date.now();
+    const errorRes = await run('error-response', ['--scene', 'ch2.txt', '--line', '4', '--vars', varsPath, '--expect', expectPath]);
+    const errorElapsed = Date.now() - errorStarted;
+    const errorReport = JSON.parse(errorRes.stdout);
+    expect(errorReport.ok).toBe(false);
+    expect(errorReport.stop).toBe('sync_incomplete');
+    expect(errorElapsed).toBeLessThan(4000);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 45000);
+
+it.runIf(process.env.WEBGAL_TEST_CHROME === '1')('runs --routes multi-route batch in one browser and distinguishes stale vocal carry-over from mismatch', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'webgal-routes-vocal-'));
+  const routesPath = join(dir, 'routes.json');
+  await writeFile(routesPath, JSON.stringify([
+    {
+      name: 'carryOverSilent',
+      choices: [1],
+      expect: [
+        { text: '有語音句', vocal: 'p1.mp3' },
+        { text: '靜音沿用句', vocal: '' },
+      ],
+    },
+    {
+      name: 'mismatchNewVocal',
+      choices: [2],
+      expect: [
+        { text: '有語音句', vocal: 'p1.mp3' },
+        { text: '不該有語音句', vocal: '' },
+      ],
+    },
+  ]));
+
+  const server = createServer((req, res) => {
+    const reqPath = (req.url ?? '/').split('?')[0];
+    if (reqPath.startsWith('/game/vocal/')) {
+      return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(SILENT_MP3);
+    }
+    if (reqPath === '/game/scene/start.txt') {
+      return res.end('林:有語音句 -vocal=p1.mp3;\nchoose:沿用:a.txt|新語音:b.txt;\n');
+    }
+    if (reqPath === '/game/scene/a.txt') {
+      return res.end('林:靜音沿用句;\n');
+    }
+    if (reqPath === '/game/scene/b.txt') {
+      return res.end('林:不該有語音句 -vocal=p2.mp3;\n');
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`
+      <style>
+        body { margin: 0; background: white; }
+        ._Choose_item_outer_ { display: inline-block; margin: 12px; }
+        ._Choose_item_ { padding: 12px 24px; background: #333; color: #fff; cursor: pointer; }
+      </style>
+      <audio id="currentVocal" src=""></audio>
+      <div id="FullScreenClick" style="position:fixed;inset:0"></div>
+      <div id="textBoxMain"><div><span class="_zhanwei_x" id="0">有語音句</span></div></div>
+      <div id="chooseContainer" style="position:fixed;top:120px;left:120px;z-index:10"></div>
+      <script>
+        fetch('game/scene/start.txt');
+        const vocal = document.getElementById('currentVocal');
+        vocal.setAttribute('src', './game/vocal/p1.mp3');
+        fetch('game/vocal/p1.mp3');
+        const box = document.getElementById('chooseContainer');
+        const glyph = document.querySelector('#textBoxMain span');
+        document.getElementById('FullScreenClick').onclick = () => {
+          box.innerHTML =
+            '<div class="_Choose_item_outer_"><div class="_Choose_item_" data-route="a.txt">沿用</div></div>' +
+            '<div class="_Choose_item_outer_"><div class="_Choose_item_" data-route="b.txt">新語音</div></div>';
+          box.querySelectorAll('._Choose_item_').forEach(el => {
+            el.onclick = () => {
+              const route = el.dataset.route;
+              box.innerHTML = '';
+              fetch('game/scene/' + route).then(() => {
+                if (route === 'a.txt') {
+                  // Stale #currentVocal.src remains p1.mp3 with NO new vocal request.
+                  glyph.textContent = '靜音沿用句';
+                } else {
+                  // Route B triggers a brand-new vocal request p2.mp3.
+                  vocal.setAttribute('src', './game/vocal/p2.mp3');
+                  fetch('game/vocal/p2.mp3').then(() => {
+                    glyph.textContent = '不該有語音句';
+                  });
+                }
+              });
+            };
+          });
+        };
+      </script>`);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('port');
+    const url = `http://127.0.0.1:${address.port}/`;
+    const result = await promisify(execFile)(
+      process.execPath,
+      ['dist/cli.js', 'playtest', '--url', url, '--routes', routesPath],
+    ).catch(e => {
+      expect(e.code).toBe(1);
+      return { stdout: String(e.stdout) };
+    });
+    const report = JSON.parse(result.stdout);
+    expect(report.ok).toBe(false);
+    expect(report.summary).toEqual({ total: 2, passed: 1, failed: 1 });
+    expect(report.routes).toHaveLength(2);
+    expect(report.routes[0]).toMatchObject({ index: 1, name: 'carryOverSilent', ok: true, stop: 'limit' });
+    expect(report.routes[0].pages[0].stage.vocal).toBe('p1.mp3');
+    expect(report.routes[0].pages[1].stage).toMatchObject({ vocal: 'p1.mp3', vocalCarriedOver: true });
+    expect(report.routes[1]).toMatchObject({ index: 2, name: 'mismatchNewVocal', ok: false, stop: 'limit' });
+    expect(report.routes[1].pages[1].issues).toContain('VOCAL_MISMATCH');
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 45000);
+
+it.runIf(process.env.WEBGAL_TEST_CHROME === '1')('ignores playEffect and prefetch requests for vocal carry-over while catching cached #currentVocal replays', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'webgal-vocal-edges-'));
+  const expectPath = join(dir, 'expect.json');
+  await writeFile(expectPath, JSON.stringify([
+    { text: '第一句', vocal: 'line01.mp3' },
+    { text: '第二句', vocal: '' },
+  ]));
+
+  const server = createServer((req, res) => {
+    const reqPath = (req.url ?? '/').split('?')[0];
+    const mode = reqPath.split('/')[2] || 'sfx-prefetch';
+    if (reqPath.endsWith('/game/vocal/line01.mp3') || reqPath.endsWith('/game/vocal/door.mp3')) {
+      return res.writeHead(200, {
+        'Content-Type': 'audio/mpeg',
+        'Cache-Control': 'public, max-age=3600',
+      }).end(SILENT_MP3);
+    }
+    if (reqPath.endsWith('/game/scene/start.txt')) {
+      return res.end('林:第一句 -vocal=line01.mp3;\n林:第二句;\n');
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`
+      <style>body { margin: 0; background: white; }</style>
+      <audio id="currentVocal" src="./game/vocal/line01.mp3"></audio>
+      <div id="FullScreenClick" style="position:fixed;inset:0"></div>
+      <div id="textBoxMain"><div><span class="_zhanwei_x" id="0">第一句</span></div></div>
+      <script>
+        const mode = '${mode}';
+        const vocal = document.getElementById('currentVocal');
+        const glyph = document.getElementById('0');
+        fetch('game/scene/start.txt');
+        vocal.play().catch(() => {});
+        document.getElementById('FullScreenClick').onclick = () => {
+          if (mode === 'sfx-prefetch') {
+            // Prefetch same vocal file (non-media resourceType) and play a different SFX under game/vocal/.
+            const link = document.createElement('link');
+            link.rel = 'prefetch';
+            link.as = 'audio';
+            link.href = './game/vocal/line01.mp3';
+            document.head.appendChild(link);
+            const sfx = new Audio('./game/vocal/door.mp3');
+            sfx.play().catch(() => {});
+            glyph.textContent = '第二句';
+          } else {
+            // Replay #currentVocal on the exact same cached line01.mp3 without changing src.
+            vocal.pause();
+            vocal.currentTime = 0;
+            vocal.play().catch(() => {});
+            glyph.textContent = '第二句';
+          }
+        };
+      </script>`);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('port');
+    const run = (mode: string) => promisify(execFile)(
+      process.execPath,
+      ['dist/cli.js', 'playtest', '--url', `http://127.0.0.1:${address.port}/games/${mode}/`, '--expect', expectPath],
+    ).catch(e => ({ code: e.code, stdout: String(e.stdout), stderr: String(e.stderr) }));
+
+    const sfxRes = await run('sfx-prefetch');
+    const sfxReport = JSON.parse(sfxRes.stdout);
+    expect(sfxReport.ok, sfxRes.stdout).toBe(true);
+    expect(sfxReport.pages[0].stage.vocal).toBe('line01.mp3');
+    expect(sfxReport.pages[1].stage).toMatchObject({ vocal: 'line01.mp3', vocalCarriedOver: true });
+    expect(sfxReport.pages[1].issues).toEqual([]);
+
+    const replayRes = await run('cached-replay');
+    const replayReport = JSON.parse(replayRes.stdout);
+    expect(replayReport.ok, replayRes.stdout).toBe(false);
+    expect(replayReport.pages[1].stage.vocal).toBe('line01.mp3');
+    expect(replayReport.pages[1].stage.vocalCarriedOver).toBeUndefined();
+    expect(replayReport.pages[1].issues).toContain('VOCAL_MISMATCH');
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 45000);

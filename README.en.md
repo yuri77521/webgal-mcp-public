@@ -10,7 +10,7 @@ When making a visual novel, you normally have to keep WebGAL Terre open to write
 - Automatically check scenes for missing files, broken audio, mistyped flags, broken branches, dead ends, infinite loops, and undefined variables
 - Turn a full story or article into a visual novel script (with isolated first-build and Live2D import), showing you a draft to review before applying anything
 - Build an index for messy folders of images, sprites, and BGM, and search for assets by mood
-- Sync your local Terre live preview to a saved scene/line and run automated local Chrome playthrough checks across branching routes and BGM
+- Sync your local Terre live preview to a saved scene/line and run automated local Chrome playthrough checks across branching routes, direct line jumps, BGM, and vocal cues
 
 Everything works through three simple roles:
 
@@ -101,7 +101,7 @@ npm run build
 
 After creating your local configuration, run `node dist/cli.js doctor --config ./webgal-mcp.local.json` to check directories and Terre even if MCP cannot start. A missing project directory puts the connection in read-only mode. Fix the configuration and reconnect.
 
-Run automated playthrough checks in local Chrome—including explicit branching paths (`--choices`), dialogue, speaker names, staging, BGM, and screenshots—with [WebGAL Tester](docs/tool-reference.md#本机播放验收).
+Run automated playthrough checks in local Chrome—including explicit branching paths (`--choices`), direct jump-to-line (`--scene --line [--vars]`, 512 KiB WS snapshot cap and WebGAL 4.6.7's ~500 ms fast-preview limit), multi-route batches (`--routes`), dialogue, speaker names, staging, BGM, vocal cues (`#currentVocal` `play` event + `media` request carry-over detection), and screenshots—with [WebGAL Tester](docs/tool-reference.md#本机播放验收).
 
 Key capabilities at a glance (see [Tool Reference](docs/tool-reference.md)): `branch_analyze` (branching/endings/variable flow), `asset_inspect` (image dimensions, PNG alpha margins, audio duration), `asset_unused` / `replace_asset` / `delete_asset` (orphan cleanup & safe replacement), and `preview_sync` (WebGAL 4.6.7 live preview jump).
 

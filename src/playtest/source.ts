@@ -5,12 +5,13 @@ import { LIMITS } from '../types.js';
 import { MAX_PAGES } from './checks.js';
 
 export type ChoiceTaken = { afterPage: number; index: number; text: string; optionCount: number };
-export type SourceEvidence = 'linear-prefix' | 'traced-route';
+export type TraceOrigin = { scene: string; line: number; settledLine?: number };
+export type SourceEvidence = 'linear-prefix' | 'traced-route' | 'direct-jump';
 
 type Cue = { line: number; endLine: number; command: string; id?: string };
 type Location = { path: string; revision: string; line: number; endLine: number; cues: Cue[] };
 type ParsedLine = ReturnType<typeof playbackLines>[number];
-type StoredScene = { revision: string; lines: ParsedLine[] };
+type StoredScene = { revision: string; lines: ParsedLine[]; lineCount: number };
 type TracedStep = {
   path: string;
   revision: string;
@@ -25,6 +26,7 @@ type TracedStep = {
 
 const CUE_COMMANDS = new Set(['changeFigure', 'changeFigureDiff', 'setTransform', 'changeBg', 'bgm']);
 const CUE_RESET_COMMANDS = new Set(['jumpLabel', 'label', 'changeScene', 'callScene', 'choose', 'return']);
+const JUMP_COMMANDS = new Set(['changeScene', 'callScene', 'jumpLabel', 'choose', 'return']);
 const UNSAFE_COMMANDS = new Set(['if', 'getUserInput', 'end', 'chooseLabel', 'jump', 'call']);
 const MAX_TRACE_STEPS = 4096;
 const MAX_CALL_STACK = 64;
@@ -97,8 +99,9 @@ export class PlaybackSources {
       this.total += raw.length;
       this.revisions.set(path, revision);
       const text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+      const lineCount = text.replaceAll('\r', '').split('\n').length;
       const lines = playbackLines(text, path);
-      this.scenes.set(path, { revision, lines });
+      this.scenes.set(path, { revision, lines, lineCount });
       let cues: Cue[] = [];
       for (const item of lines) {
         const { line, endLine, command, id } = item;
@@ -117,19 +120,77 @@ export class PlaybackSources {
     } catch { this.incomplete = true; }
   }
 
-  trace(choicesTaken: ChoiceTaken[] = [], maxPages = MAX_PAGES): { steps: TracedStep[]; safe: boolean } {
-    if (this.incomplete) return { steps: [], safe: false };
-    const startScene = this.scenes.get('start.txt');
-    if (!startScene) return { steps: [], safe: false };
+  sceneLineCount(scenePath: string): number | undefined {
+    try {
+      const normalized = validateRelativePath(scenePath);
+      return this.scenes.get(normalized)?.lineCount;
+    } catch {
+      return undefined;
+    }
+  }
 
-    const steps: TracedStep[] = [];
-    const callStack: { scene: string; index: number }[] = [];
+  trace(choicesTaken: ChoiceTaken[] = [], maxPages = MAX_PAGES, origin?: TraceOrigin): { steps: TracedStep[]; safe: boolean } {
+    if (this.incomplete) return { steps: [], safe: false };
     let scenePath = 'start.txt';
-    let scene = startScene;
+    let scene = this.scenes.get(scenePath);
     let index = 0;
     let cues: Cue[] = [];
     let transitionMs = 0;
     let live2d = false;
+    if (origin) {
+      if (
+        !Number.isInteger(origin.line) ||
+        origin.line < 1 ||
+        (origin.settledLine !== undefined && (!Number.isInteger(origin.settledLine) || origin.settledLine < origin.line))
+      ) {
+        return { steps: [], safe: false };
+      }
+      scenePath = origin.scene;
+      scene = this.scenes.get(scenePath);
+      if (!scene) return { steps: [], safe: false };
+      const startLine = origin.settledLine ?? origin.line;
+      if (startLine > scene.lineCount) return { steps: [], safe: false };
+      let startIndex = -1;
+      for (let i = 0; i < scene.lines.length; i++) {
+        const item = scene.lines[i];
+        if (item.line < startLine && item.endLine < startLine) {
+          if (item.command === 'changeFigure' && isLive2dFigure(item.text)) {
+            live2d = true;
+          }
+          if (item.endLine >= origin.line) {
+            if (item.dynamic || UNSAFE_COMMANDS.has(item.command) || JUMP_COMMANDS.has(item.command)) {
+              return { steps: [], safe: false };
+            }
+            if (CUE_COMMANDS.has(item.command)) {
+              transitionMs = Math.max(transitionMs, item.transitionMs);
+              cues.push({
+                line: item.line,
+                endLine: item.endLine,
+                command: item.command,
+                id: typeof item.id === 'string' ? item.id.slice(0, 128) : undefined,
+              });
+              if (cues.length > 12) cues.shift();
+            } else if (item.command === 'label' || item.command === 'say') {
+              cues = [];
+              transitionMs = 0;
+            }
+          }
+          continue;
+        }
+        // Covers either item spanning startLine or the first sentence with line >= startLine.
+        if (item.line < startLine && (item.dynamic || UNSAFE_COMMANDS.has(item.command) || JUMP_COMMANDS.has(item.command))) {
+          return { steps: [], safe: false };
+        }
+        startIndex = i;
+        break;
+      }
+      if (startIndex < 0) return { steps: [], safe: false };
+      index = startIndex;
+    }
+    if (!scene) return { steps: [], safe: false };
+
+    const steps: TracedStep[] = [];
+    const callStack: { scene: string; index: number }[] = [];
     let crossedControlFlow = false;
     let tracedChoices = 0;
     let instructionSteps = 0;
@@ -158,7 +219,7 @@ export class PlaybackSources {
           cues,
           transitionMs,
           live2d,
-          evidence: crossedControlFlow ? 'traced-route' : 'linear-prefix',
+          evidence: origin ? 'direct-jump' : crossedControlFlow ? 'traced-route' : 'linear-prefix',
         });
         cues = [];
         transitionMs = 0;
@@ -281,25 +342,25 @@ export class PlaybackSources {
   }
 
   // Only apply timing from the verified deterministic trace, never from a preloaded branch.
-  transitionFor(text: string, previous: string[], choicesTaken: ChoiceTaken[] = []) {
-    const { steps } = this.trace(choicesTaken, Math.max(MAX_PAGES, previous.length + 1));
+  transitionFor(text: string, previous: string[], choicesTaken: ChoiceTaken[] = [], origin?: TraceOrigin) {
+    const { steps } = this.trace(choicesTaken, Math.max(MAX_PAGES, previous.length + 1), origin);
     const cue = steps[previous.length];
     return cue?.text === text && previous.every((value, i) => steps[i]?.text === value)
       ? cue.transitionMs : 0;
   }
 
   // Only report Live2D usage from the verified deterministic trace.
-  hasLive2dOnOpening(text: string, previous: string[], choicesTaken: ChoiceTaken[] = []): boolean {
+  hasLive2dOnOpening(text: string, previous: string[], choicesTaken: ChoiceTaken[] = [], origin?: TraceOrigin): boolean {
     if (this.incomplete) return false;
-    const { steps } = this.trace(choicesTaken, Math.max(MAX_PAGES, previous.length + 1));
+    const { steps } = this.trace(choicesTaken, Math.max(MAX_PAGES, previous.length + 1), origin);
     const cue = steps[previous.length];
     return !!cue?.live2d && cue.text === text &&
       previous.every((value, i) => steps[i]?.text === value);
   }
 
-  locate(text: string, previous: string[] = [], choicesTaken: ChoiceTaken[] = []) {
+  locate(text: string, previous: string[] = [], choicesTaken: ChoiceTaken[] = [], origin?: TraceOrigin) {
     const candidates = this.byText.get(text) ?? [];
-    const { steps } = this.trace(choicesTaken, Math.max(MAX_PAGES, previous.length + 1));
+    const { steps } = this.trace(choicesTaken, Math.max(MAX_PAGES, previous.length + 1), origin);
     const index = previous.length;
     const step = steps[index];
     const aligned = candidates.length === 1 && !!step &&

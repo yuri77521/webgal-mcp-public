@@ -138,6 +138,36 @@ export async function start(page: Page) {
   return false;
 }
 
+// Direct sync-scene jumps bypass the Title screen, but a fresh browser context
+// in WebGAL 4.6.7 can still show the first-run language picker overlay on top
+// of #FullScreenClick. Dismiss only that recognized overlay if present.
+export async function dismissJumpOverlays(page: Page) {
+  const language = page.locator(
+    '[class*="langSelect"] :text-is("简体中文"), [class*="langWrapper"] :text-is("简体中文")',
+  ).first();
+  const deadline = Date.now() + 3000;
+  let clicked = false;
+  while (Date.now() < deadline) {
+    const state = await page.evaluate(sample);
+    if (state.advance || state.choice) return true;
+    if (!clicked && await language.isVisible().catch(() => false)) {
+      const point = await language.evaluate(el => {
+        const r = el.getBoundingClientRect();
+        const x = r.x + r.width / 2, y = r.y + r.height / 2;
+        const hit = document.elementFromPoint(x, y);
+        return hit && (el.contains(hit) || el.parentElement === hit.parentElement) ? { x, y } : null;
+      });
+      if (point) {
+        await page.mouse.click(point.x, point.y);
+        clicked = true;
+      }
+    }
+    await page.waitForTimeout(80);
+  }
+  const state = await page.evaluate(sample);
+  return state.advance || state.choice;
+}
+
 export async function nextFrame(page: Page, previous?: Frame) {
   let key = '';
   let since = Date.now();
@@ -222,4 +252,21 @@ export function readBgm(): string | null {
   const match = /(?:^|\/)game\/bgm\/([^?#]+)/.exec(url.pathname);
   if (!match) return null;
   try { return decodeURIComponent(match[1]).slice(0, 512); } catch { return null; }
+}
+
+// Evaluate in Chrome. Read #currentVocal raw src so "" is not resolved to document.baseURI.
+// Check empty BEFORE el.error because real Chrome sets MediaError(4) on empty src="".
+export function readVocal(): { asset: string | null; raw: string | null; error: boolean } {
+  const el = document.getElementById('currentVocal');
+  if (!el) return { asset: null, raw: null, error: false };
+  const raw = el.getAttribute('src');
+  if (raw === null || raw.trim() === '') return { asset: '', raw: raw ?? '', error: false };
+  const mediaError = (el as HTMLMediaElement).error;
+  if (mediaError !== null && mediaError !== undefined) return { asset: null, raw, error: true };
+  let url: URL;
+  try { url = new URL(raw, location.href); } catch { return { asset: null, raw, error: false }; }
+  if (!/^https?:$/i.test(url.protocol) || url.origin !== location.origin) return { asset: null, raw, error: false };
+  const match = /(?:^|\/)game\/vocal\/([^?#]+)/.exec(url.pathname);
+  if (!match) return { asset: null, raw, error: false };
+  try { return { asset: decodeURIComponent(match[1]).slice(0, 512), raw, error: false }; } catch { return { asset: null, raw, error: false }; }
 }

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { MAX_PAGES, type Expected } from './checks.js';
+import { MAX_PAGES, type DebugVar, type Expected, type JumpTarget } from './checks.js';
 
 const finding = z.object({ code: z.string().max(80), ids: z.array(z.string().max(128)).max(2) });
 const page = z.object({
@@ -20,14 +20,32 @@ const baseline = z.object({
 });
 type Observed = z.infer<typeof page>;
 
-export function expectationId(expected: Expected[], choices: number[] = []) {
-  const payload = choices.length ? { expected, choices } : expected;
+export function expectationId(
+  expected: Expected[],
+  choices: number[] = [],
+  jump?: JumpTarget,
+  vars?: DebugVar[],
+) {
+  const payload = !choices.length && !jump && (!vars || vars.length === 0)
+    ? expected
+    : {
+        expected,
+        ...(choices.length ? { choices } : {}),
+        ...(jump ? { jump } : {}),
+        ...(vars?.length ? { vars } : {}),
+      };
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
-export function priorPages(input: unknown, expected: Expected[], choices: number[] = []) {
+export function priorPages(
+  input: unknown,
+  expected: Expected[],
+  choices: number[] = [],
+  jump?: JumpTarget,
+  vars?: DebugVar[],
+) {
   const report = baseline.parse(input);
-  if (report.expectationId !== expectationId(expected, choices) || report.pages.length > expected.length ||
+  if (report.expectationId !== expectationId(expected, choices, jump, vars) || report.pages.length > expected.length ||
       report.pages.some((p, i) => p.page !== i + 1)) throw new Error('Unrelated playback report');
   return report.pages;
 }
@@ -43,7 +61,7 @@ export function comparePages(before: Observed[], after: Observed[]) {
   const current = findings(after);
   const has = (items: typeof old, f: typeof old[number]) =>
     items.some(o => o.page === f.page && o.code === f.code && JSON.stringify(o.ids) === JSON.stringify(f.ids));
-  const validEvidence = (e?: string) => e === 'linear-prefix' || e === 'traced-route';
+  const validEvidence = (e?: string) => e === 'linear-prefix' || e === 'traced-route' || e === 'direct-jump';
   const unverified = old.filter(f => {
     const page = after[f.page - 1];
     if (!page) return true;
@@ -57,6 +75,7 @@ export function comparePages(before: Observed[], after: Observed[]) {
     if (f.code !== 'TEXT_MISMATCH' && prior.text !== page.text) return true;
     if (f.code !== 'SPEAKER_MISMATCH' && prior.speaker !== page.speaker) return true;
     if (f.code === 'BGM_MISMATCH' && page.issues.includes('BGM_UNVERIFIED')) return true;
+    if (f.code === 'VOCAL_MISMATCH' && page.issues.includes('VOCAL_UNVERIFIED')) return true;
     if (!f.ids.length) return false;
     if (page.issues.includes('FIGURES_UNVERIFIED')) return true;
     // A missing or unrendered actor provides no evidence that their costume, kind, or position was fixed.

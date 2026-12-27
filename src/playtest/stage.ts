@@ -31,6 +31,7 @@ export interface PixelStability {
 export interface CheckStageOptions {
   bgUnverified?: boolean;
   bgm?: string | null;
+  vocal?: { asset: string | null; carriedOver: boolean; error: boolean };
 }
 
 const LIVE2D_MASK_PAD = 0.005;
@@ -241,9 +242,28 @@ export function checkStage(
     if (bgm === null) failures.push({ code: 'BGM_UNVERIFIED', ids: [] });
     else if (bgm !== expected.bgm) failures.push({ code: 'BGM_MISMATCH', ids: [] });
   }
+  const vocalFields = options?.vocal !== undefined
+    ? {
+        vocal: options.vocal.asset,
+        ...(options.vocal.carriedOver ? { vocalCarriedOver: true } : {}),
+      }
+    : {};
+  if (expected?.vocal !== undefined) {
+    if (expected.vocal === '') {
+      if (!options?.vocal || options.vocal.error || options.vocal.asset === null) {
+        failures.push({ code: 'VOCAL_UNVERIFIED', ids: [] });
+      } else if (options.vocal.asset !== '' && !options.vocal.carriedOver) {
+        failures.push({ code: 'VOCAL_MISMATCH', ids: [] });
+      }
+    } else if (!options?.vocal || options.vocal.asset === null || options.vocal.error) {
+      failures.push({ code: 'VOCAL_UNVERIFIED', ids: [] });
+    } else if (options.vocal.asset !== expected.vocal) {
+      failures.push({ code: 'VOCAL_MISMATCH', ids: [] });
+    }
+  }
   if (!figures) {
     if (expected?.figures?.length) failures.push({ code: 'FIGURES_UNVERIFIED', ids: [] });
-    return { figures, dark, bgm, review, failures };
+    return { figures, dark, bgm, ...vocalFields, review, failures };
   }
   const unloadedIds = new Set<string>();
   for (const f of figures) {
@@ -292,5 +312,5 @@ export function checkStage(
     const live2dIds = figures.filter(f => f.kind === 'live2d' && f.loaded !== false).map(f => f.id);
     if (live2dIds.length) review.push({ code: 'LIVE2D_BG_UNVERIFIED', ids: live2dIds });
   }
-  return { figures, dark, bgm, review, failures };
+  return { figures, dark, bgm, ...vocalFields, review, failures };
 }
