@@ -10,7 +10,7 @@
 - 自動排查場景裡的漏圖、壞音檔、錯拼參數，以及分支斷鏈、死胡同、死循環和未定義變數
 - 把一整篇文章整理成視覺小說劇本（支援隔離首版與 Live2D 匯入），先給你看草案再決定要不要用
 - 幫你給雜亂的圖片、立繪和背景音樂建目錄，按氣氛搜尋素材
-- 支援同步跳轉本機 Terre 即時預覽，並用本機 Chrome 自動跑通多分支與 BGM 實機驗收
+- 支援同步跳轉本機 Terre 即時預覽，並用本機 Chrome 自動跑通多分支、直跳行號、BGM 與語音實機驗收
 
 整個過程只需要三個角色配合，分工很簡單：
 
@@ -101,7 +101,7 @@ npm run build
 
 建立本機設定後，執行 `node dist/cli.js doctor --config ./webgal-mcp.local.json`。即使 MCP 無法啟動，也能檢查目錄和 Terre 連線。工程目錄缺失時連線會降為唯讀，修復後請重新啟動。
 
-用本機 Chrome 自動翻頁、按指定選項（`--choices`）走多分支路線，核對對白、姓名、立繪演出與 BGM 並儲存截圖，詳見 [WebGAL Tester](docs/tool-reference.md#本机播放验收)。
+用本機 Chrome 自動翻頁、按指定選項（`--choices`）走多分支路線、直跳指定場景行號（`--scene --line [--vars]`，本機 WS 快照上限 512 KiB，受 WebGAL 4.6.7 約 500 毫秒快速預覽逾時限制）、批次跑多條路線（`--routes`），核對對白、姓名、立繪演出、BGM 與語音（依 `#currentVocal` `play` 事件與 `media` 請求精準判定沿用）並儲存截圖，詳見 [WebGAL Tester](docs/tool-reference.md#本机播放验收)。
 
 常用新能力速查（詳見 [工具參考](docs/tool-reference.md)）：`branch_analyze`（分支／結局／變數流分析）、`asset_inspect`（圖片尺寸／透明邊距／音檔時長）、`asset_unused` / `replace_asset` / `delete_asset`（孤兒素材清理與安全替換）、`preview_sync`（WebGAL 4.6.7 預覽跳轉）。
 

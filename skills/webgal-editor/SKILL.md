@@ -19,9 +19,9 @@ Use the registered webgal MCP and Node.js 24. The source of truth is the current
 
 ## 从 Tester 定位问题
 
-如收到 [Tester](../webgal-tester/SKILL.md) 报告，先核对保存工程与实际预览。用 `scene_read` 重新读取目标场景，按上下文确认唯一候选和实际触发指令。向 `scripts/local-edit.mjs` 的标准输入传入 JSON，字段为 `mode: "tester-draft"`、`projectId`、本次磁盘快照 `scene`、该页的整个 `source` 对象、已核对的完整原文 `before` 和认可的替换 `after`。默认选中对白，修改演出时另传候选指令的 `cueLine`。仅接受带 `linear-prefix`（静态开场）或 `traced-route`（确定性跨场景/已选路线）证据的唯一候选。报告不唯一、使用了动态文本、文件路径或版本不同、原文不符时停止并手工定位。
+如收到 [Tester](../webgal-tester/SKILL.md) 报告，先核对保存工程与实际预览。用 `scene_read` 重新读取目标场景，按上下文确认唯一候选和实际触发指令。向 `scripts/local-edit.mjs` 的标准输入传入 JSON，字段为 `mode: "tester-draft"`、`projectId`、本次磁盘快照 `scene`、该页的整个 `source` 对象、已核对的完整原文 `before` 和认可的替换 `after`。默认选中对白，修改演出时另传候选指令的 `cueLine`。仅接受带 `linear-prefix`（静态开场）或 `traced-route`（确定性跨场景/已选路线）证据的唯一候选。`direct-jump` 证据仅用于快速中段视觉核查（可配合 `branch_analyze(includeRoutes: true)` 与 `playtest --scene --line` 定位和复验），不用于 `tester-draft`。报告不唯一、使用了动态文本、文件路径或版本不同、原文不符或为 `direct-jump` 时停止并手工定位。
 
-该操作只生成草案。后续仍需预览差异、保存交接与计划审批。完成后让 Tester 在更新后的预览中使用原先的期望做 `--recheck`。
+该操作只生成草案。后续仍需预览差异、保存交接与计划审批。完成后让 Tester 在更新后的预览中使用原先的期望做 `--recheck`。量测素材时，`asset_inspect` 可直接传入 `asset_list` / `asset_unused` 返回的 `relativePath` 或带 `game/<kind>/` 前缀的路径。
 
 ## Locate and preview
 

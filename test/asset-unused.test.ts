@@ -56,9 +56,9 @@ describe('ISSUE-01 references and asset_unused', () => {
     expect(all.totalCount).toBe(3);
     expect(all.totalBytes).toBe('orphan-bg'.length + 'deep-bg'.length + 'orphan-voice'.length);
     expect(all.unused).toEqual([
-      { path: 'game/background/orphan.png', kind: 'background', bytes: 9, revision: sha256('orphan-bg') },
-      { path: 'game/background/sub/deep.png', kind: 'background', bytes: 7, revision: sha256('deep-bg') },
-      { path: 'game/vocal/orphan.ogg', kind: 'vocal', bytes: 12, revision: sha256('orphan-voice') },
+      { path: 'game/background/orphan.png', relativePath: 'orphan.png', kind: 'background', bytes: 9, revision: sha256('orphan-bg') },
+      { path: 'game/background/sub/deep.png', relativePath: 'sub/deep.png', kind: 'background', bytes: 7, revision: sha256('deep-bg') },
+      { path: 'game/vocal/orphan.ogg', relativePath: 'orphan.ogg', kind: 'vocal', bytes: 12, revision: sha256('orphan-voice') },
     ]);
     expect(all.coverage.complete).toBe(true);
     expect(all.coverage.dynamicReferencesPresent).toBe(false);
@@ -327,8 +327,113 @@ describe('ISSUE-01 references and asset_unused', () => {
       expect(res.isError).not.toBe(true);
       const data = JSON.parse((res.content as Array<{ type: string; text: string }>)[0].text);
       expect(data.unused.map((u: { path: string }) => u.path)).toEqual(['game/background/drop.png']);
+      expect(data.unused.map((u: { relativePath: string }) => u.relativePath)).toEqual(['drop.png']);
     } finally {
       await client.close();
     }
+  });
+
+  it('returns relativePath from asset_list and paginates >100 orphan files in asset_unused with revisions', async () => {
+    await writeProjectFile(projectRoot, 'game/config.txt', 'Game_name:Demo;\n');
+    await writeProjectFile(projectRoot, 'game/scene/start.txt', 'Alice:Empty;\n');
+    await writeProjectFile(projectRoot, 'game/figure/hero/stand.png', 'fig-data');
+
+    const listed = await service.assets('demo', 'figure', {});
+    expect(listed.items).toHaveLength(1);
+    expect(listed.items[0]).toMatchObject({
+      path: 'game/figure/hero/stand.png',
+      relativePath: 'hero/stand.png',
+      kind: 'figure',
+    });
+
+    // Create 105 orphan backgrounds (> maxItems = 100)
+    const expectedTotalBytes = [];
+    for (let i = 0; i < 105; i += 1) {
+      const name = `bg_${String(i).padStart(3, '0')}.png`;
+      const body = `orphan-${i}`;
+      expectedTotalBytes.push(body.length);
+      await writeProjectFile(projectRoot, `game/background/${name}`, body);
+    }
+    const sumBytes = expectedTotalBytes.reduce((a, b) => a + b, 0);
+
+    const page1 = await service.unusedAssets('demo', { kinds: ['background'] });
+    expect(page1.totalCount).toBe(105);
+    expect(page1.totalBytes).toBe(sumBytes);
+    expect(page1.unused).toHaveLength(100);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextCursor).toBeDefined();
+    expect(page1.coverage.truncated).toBe(false);
+    expect(page1.unused[0]).toEqual({
+      path: 'game/background/bg_000.png',
+      relativePath: 'bg_000.png',
+      kind: 'background',
+      bytes: 'orphan-0'.length,
+      revision: sha256('orphan-0'),
+    });
+
+    const page2 = await service.unusedAssets('demo', {
+      kinds: ['background'],
+      cursor: page1.nextCursor,
+    });
+    expect(page2.totalCount).toBe(105);
+    expect(page2.totalBytes).toBe(sumBytes);
+    expect(page2.unused).toHaveLength(5);
+    expect(page2.hasMore).toBe(false);
+    expect(page2.nextCursor).toBeUndefined();
+    expect(page2.coverage.truncated).toBe(false);
+    expect(page2.unused[4]).toEqual({
+      path: 'game/background/bg_104.png',
+      relativePath: 'bg_104.png',
+      kind: 'background',
+      bytes: 'orphan-104'.length,
+      revision: sha256('orphan-104'),
+    });
+
+    // Small custom limit
+    const small = await service.unusedAssets('demo', { kinds: ['background'], limit: 2 });
+    expect(small.unused).toHaveLength(2);
+    expect(small.hasMore).toBe(true);
+    expect(small.nextCursor).toBeDefined();
+    expect(small.coverage.truncated).toBe(false);
+    const smallNext = await service.unusedAssets('demo', {
+      kinds: ['background'],
+      limit: 2,
+      cursor: small.nextCursor,
+    });
+    expect(smallNext.unused.map(u => u.relativePath)).toEqual(['bg_002.png', 'bg_003.png']);
+
+    // Stale cursor rejection when an unused file is added or deleted between pages
+    await writeProjectFile(projectRoot, 'game/background/bg_extra.png', 'extra');
+    await expect(service.unusedAssets('demo', {
+      kinds: ['background'],
+      limit: 2,
+      cursor: small.nextCursor,
+    })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    await rm(path.join(projectRoot, 'game', 'background', 'bg_extra.png'));
+    const smallRetry = await service.unusedAssets('demo', {
+      kinds: ['background'],
+      limit: 2,
+      cursor: small.nextCursor,
+    });
+    expect(smallRetry.unused.map(u => u.relativePath)).toEqual(['bg_002.png', 'bg_003.png']);
+
+    await rm(path.join(projectRoot, 'game', 'background', 'bg_000.png'));
+    await expect(service.unusedAssets('demo', {
+      kinds: ['background'],
+      limit: 2,
+      cursor: small.nextCursor,
+    })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+
+    // Malformed / mismatched / invalid limit / out-of-range cursor must throw INVALID_ARGUMENT
+    await expect(service.unusedAssets('demo', { kinds: ['background'], cursor: 'not-valid-cursor!' }))
+      .rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    await expect(service.unusedAssets('demo', { kinds: ['background'], cursor: Buffer.from('{"bad":1}').toString('base64url') }))
+      .rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    await expect(service.unusedAssets('demo', { kinds: ['figure'], cursor: page1.nextCursor }))
+      .rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    await expect(service.unusedAssets('demo', { kinds: ['background'], limit: 0 }))
+      .rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    await expect(service.unusedAssets('demo', { kinds: ['background'], limit: 101 }))
+      .rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
   });
 });

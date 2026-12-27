@@ -3,10 +3,13 @@ import { PNG } from 'pngjs';
 import {
   checkStage, darkFraction, readFigures, sameFigures, samePixels, samePixelsMasked, stagePixels, type Figure,
 } from '../src/playtest/stage.js';
-import { expectations, parseChoices, MAX_CHOICES } from '../src/playtest/checks.js';
+import {
+  expectations, isPreviewSyncWs, jumpTarget, MAX_CHOICES, MAX_DEBUG_VARS, MAX_ROUTES,
+  parseChoices, parseDebugVars, parseRoutes,
+} from '../src/playtest/checks.js';
 import { PlaybackSources } from '../src/playtest/source.js';
 import { comparePages, expectationId, priorPages } from '../src/playtest/recheck.js';
-import { readBgm } from '../src/playtest/browser.js';
+import { readBgm, readVocal } from '../src/playtest/browser.js';
 import { playbackLines } from '../src/analysis.js';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -557,4 +560,212 @@ it('normalizes same-origin BGM URLs and rejects cross-origin or broken audio', (
     if (prevAudio === undefined) delete g.HTMLAudioElement; else g.HTMLAudioElement = prevAudio;
     if (prevLoc === undefined) delete g.location; else g.location = prevLoc;
   }
+});
+
+it('validates jumpTarget, parseDebugVars, parseRoutes, and isPreviewSyncWs', () => {
+  expect(jumpTarget(undefined, undefined)).toBeUndefined();
+  expect(jumpTarget('ch2.txt', '4')).toEqual({ scene: 'ch2.txt', line: 4 });
+  expect(jumpTarget('sub/ch2.txt', 12)).toEqual({ scene: 'sub/ch2.txt', line: 12 });
+  expect(() => jumpTarget('ch2.txt', undefined)).toThrow();
+  expect(() => jumpTarget(undefined, '4')).toThrow();
+  for (const badScene of ['', 'ch2.json', '../ch2.txt', 'http://127.0.0.1/a.txt', 'ch2.txt?x=1', 'a%20b.txt', 'ch2.txt\n']) {
+    expect(() => jumpTarget(badScene, 1), badScene).toThrow();
+  }
+  for (const badLine of ['', '0', '01', '-1', 0, 1.5, 1_000_001]) {
+    expect(() => jumpTarget('ch2.txt', badLine), String(badLine)).toThrow();
+  }
+
+  expect(parseDebugVars({ b: 2, a: 'hi', flag: true })).toEqual([
+    { key: 'a', value: 'hi' },
+    { key: 'b', value: 2 },
+    { key: 'flag', value: true },
+  ]);
+  expect(parseDebugVars([
+    { key: 'score', value: 10 },
+    { key: 'score', value: 20, isGlobal: true },
+  ])).toEqual([
+    { key: 'score', value: 10 },
+    { key: 'score', value: 20, isGlobal: true },
+  ]);
+  expect(parseDebugVars([
+    { key: 'z', value: 1, isGlobal: true },
+    { key: 'b', value: 2, isGlobal: false },
+    { key: 'a', value: 3, isGlobal: true },
+    { key: 'a', value: 4 },
+  ])).toEqual([
+    { key: 'a', value: 4 },
+    { key: 'b', value: 2 },
+    { key: 'a', value: 3, isGlobal: true },
+    { key: 'z', value: 1, isGlobal: true },
+  ]);
+  expect(() => parseDebugVars('not-object')).toThrow();
+  expect(() => parseDebugVars([{ key: 'a', value: 1 }, { key: 'a', value: 2 }])).toThrow();
+  expect(() => parseDebugVars([{ key: 'a', value: 1 }, { key: 'a', value: 2, isGlobal: false }])).toThrow();
+  expect(() => parseDebugVars([{ key: '1bad', value: 1 }])).toThrow();
+  expect(() => parseDebugVars([{ key: 'a', value: Number.POSITIVE_INFINITY }])).toThrow();
+  expect(() => parseDebugVars([{ key: 'a', value: 'x'.repeat(1025) }])).toThrow();
+  expect(() => parseDebugVars([{ key: 'a', value: 1, extra: true }])).toThrow();
+  expect(() => parseDebugVars(
+    Array.from({ length: MAX_DEBUG_VARS + 1 }, (_, i) => ({ key: `v${i}`, value: i })),
+  )).toThrow();
+
+  const parsedRoutes = parseRoutes([
+    { name: 'r1', pages: 2, choices: [1] },
+    { name: 'r2', expect: [{ text: 'hi', vocal: 'v1.mp3' }], jump: { scene: 'ch2.txt', line: 4 }, vars: { hp: 3 } },
+  ]);
+  expect(parsedRoutes).toHaveLength(2);
+  expect(parsedRoutes[1]).toMatchObject({
+    name: 'r2',
+    choices: [],
+    jump: { scene: 'ch2.txt', line: 4 },
+    vars: [{ key: 'hp', value: 3 }],
+  });
+  expect(() => parseRoutes([])).toThrow();
+  expect(() => parseRoutes(Array.from({ length: MAX_ROUTES + 1 }, () => ({ pages: 1 })))).toThrow();
+  expect(() => parseRoutes([{ pages: 1, expect: [{ text: 'hi' }] }])).toThrow();
+  expect(() => parseRoutes([{}])).toThrow();
+  expect(() => parseRoutes([{ pages: 1, unknown: true }])).toThrow();
+  expect(() => parseRoutes([{ pages: 1, jump: { scene: 'ch2.txt' } }])).toThrow();
+  expect(() => parseRoutes([{ pages: 1, vars: { hp: 3 } }])).toThrow();
+  expect(() => parseRoutes([{ pages: 1, vars: [] }])).toThrow();
+
+  const target = new URL('http://127.0.0.1:3001/games/demo/');
+  expect(isPreviewSyncWs(target, 'ws://127.0.0.1:3001/api/webgalsync')).toBe(true);
+  expect(isPreviewSyncWs(target, 'wss://127.0.0.1:3001/api/webgalsync')).toBe(false);
+  expect(isPreviewSyncWs(target, 'ws://127.0.0.1:3002/api/webgalsync')).toBe(false);
+  expect(isPreviewSyncWs(target, 'ws://127.0.0.1:3001/other')).toBe(false);
+  expect(isPreviewSyncWs(target, 'ws://127.0.0.1:3001/api/webgalsync?x=1')).toBe(false);
+  expect(isPreviewSyncWs(target, 'ws://127.0.0.1:3001/api/webgalsync#h')).toBe(false);
+  expect(isPreviewSyncWs(target, 'ws://u:p@127.0.0.1:3001/api/webgalsync')).toBe(false);
+  expect(isPreviewSyncWs(target, 'not-a-url')).toBe(false);
+});
+
+it('traces direct-jump origins, scans pre-jump Live2D, checks sceneLineCount, and fails closed', () => {
+  const sources = new PlaybackSources();
+  sources.add('ch2.txt', Buffer.from(
+    'changeFigure:hero.model3.json -id=lin -next;\n林:跳前;\nchangeBg:hall.png -next;\n林:到達;\n林:下一句;\n',
+  ));
+  expect(sources.sceneLineCount('ch2.txt')).toBe(6);
+  expect(sources.sceneLineCount('missing.txt')).toBeUndefined();
+  expect(sources.sceneLineCount('../escape.txt')).toBeUndefined();
+
+  const origin = { scene: 'ch2.txt', line: 4, settledLine: 4 };
+  expect(sources.hasLive2dOnOpening('到達', [], [], origin)).toBe(true);
+  expect(sources.locate('到達', [], [], origin)).toMatchObject({
+    status: 'unique',
+    evidence: 'direct-jump',
+    candidates: [{ path: 'ch2.txt', line: 4 }],
+  });
+  expect(sources.locate('下一句', ['到達'], [], origin)).toMatchObject({
+    status: 'unique',
+    evidence: 'direct-jump',
+    candidates: [{ path: 'ch2.txt', line: 5 }],
+  });
+  // Out-of-range line fails closed.
+  expect(sources.locate('到達', [], [], { scene: 'ch2.txt', line: 99 }).status).toBe('unverified');
+
+  // Dynamic/unsafe command between origin.line and origin.settledLine fails closed.
+  const unsafe = new PlaybackSources();
+  unsafe.add('ch2.txt', Buffer.from('林:前;\nif:flag==1 -next;\n林:後;\n'));
+  expect(unsafe.locate('後', [], [], { scene: 'ch2.txt', line: 2, settledLine: 3 }).status).toBe('unverified');
+
+  // Safe -next cue between origin.line and origin.settledLine preserves transitionMs and cues.
+  const nextCue = new PlaybackSources();
+  nextCue.add('ch2.txt', Buffer.from('林:前;\nchangeBg:bg.png -duration=4000 -next;\n林:到達;\n'));
+  const cueOrigin = { scene: 'ch2.txt', line: 2, settledLine: 3 };
+  expect(nextCue.transitionFor('到達', [], [], cueOrigin)).toBe(4000);
+  const cueTrace = nextCue.trace([], 5, cueOrigin);
+  expect(cueTrace.safe).toBe(true);
+  expect(cueTrace.steps[0]).toMatchObject({
+    path: 'ch2.txt',
+    line: 3,
+    text: '到達',
+    transitionMs: 4000,
+    cues: [{ line: 2, endLine: 2, command: 'changeBg' }],
+    evidence: 'direct-jump',
+  });
+
+  // Label in [origin.line, startLine) resets accumulated transitionMs and cues.
+  const labelReset = new PlaybackSources();
+  labelReset.add('ch2.txt', Buffer.from('林:前;\nchangeBg:bg.png -duration=4000 -next;\nlabel:L;\n林:到達;\n'));
+  const resetOrigin = { scene: 'ch2.txt', line: 2, settledLine: 4 };
+  expect(labelReset.transitionFor('到達', [], [], resetOrigin)).toBe(0);
+  expect(labelReset.trace([], 5, resetOrigin).steps[0].cues).toEqual([]);
+});
+
+it('evaluates vocal assertions, carry-over silence, mismatch, unverified, and readVocal empty-before-error', () => {
+  const voiced = expectations.parse([{ text: '甲', vocal: 'p1.mp3' }])[0];
+  const silent = expectations.parse([{ text: '乙', vocal: '' }])[0];
+
+  expect(checkStage([], null, 0, voiced, { vocal: { asset: 'p1.mp3', carriedOver: false, error: false } }))
+    .toMatchObject({ vocal: 'p1.mp3', failures: [] });
+  expect(checkStage([], null, 0, voiced, { vocal: { asset: 'p2.mp3', carriedOver: false, error: false } }).failures)
+    .toEqual([{ code: 'VOCAL_MISMATCH', ids: [] }]);
+  expect(checkStage([], null, 0, voiced, { vocal: { asset: null, carriedOver: false, error: true } }).failures)
+    .toEqual([{ code: 'VOCAL_UNVERIFIED', ids: [] }]);
+  expect(checkStage([], null, 0, voiced, { vocal: { asset: null, carriedOver: false, error: false } }).failures)
+    .toEqual([{ code: 'VOCAL_UNVERIFIED', ids: [] }]);
+
+  expect(checkStage([], null, 0, silent, { vocal: { asset: '', carriedOver: false, error: false } }))
+    .toMatchObject({ vocal: '', failures: [] });
+  expect(checkStage([], null, 0, silent, { vocal: { asset: 'p1.mp3', carriedOver: true, error: false } }))
+    .toMatchObject({ vocal: 'p1.mp3', vocalCarriedOver: true, failures: [] });
+  expect(checkStage([], null, 0, silent, { vocal: { asset: 'p2.mp3', carriedOver: false, error: false } }).failures)
+    .toEqual([{ code: 'VOCAL_MISMATCH', ids: [] }]);
+  expect(checkStage([], null, 0, silent, { vocal: { asset: null, carriedOver: false, error: true } }).failures)
+    .toEqual([{ code: 'VOCAL_UNVERIFIED', ids: [] }]);
+
+  const g = globalThis as { document?: unknown; location?: unknown };
+  const prevDoc = g.document;
+  const prevLoc = g.location;
+  g.location = { href: 'http://127.0.0.1:3001/games/demo/', origin: 'http://127.0.0.1:3001' };
+  const evalVocal = (raw: string | null, error: object | null = null, missing = false) => {
+    const el = missing ? null : {
+      error,
+      getAttribute: (name: string) => name === 'src' ? raw : null,
+    };
+    g.document = { getElementById: (id: string) => id === 'currentVocal' ? el : null };
+    return readVocal();
+  };
+  try {
+    expect(evalVocal(null, null, true)).toEqual({ asset: null, raw: null, error: false });
+    // Empty src checked BEFORE MediaError(4).
+    expect(evalVocal('', { code: 4 })).toEqual({ asset: '', raw: '', error: false });
+    expect(evalVocal('./game/vocal/p1.mp3')).toEqual({ asset: 'p1.mp3', raw: './game/vocal/p1.mp3', error: false });
+    expect(evalVocal('/game/vocal/sub/line%201.ogg')).toEqual({ asset: 'sub/line 1.ogg', raw: '/game/vocal/sub/line%201.ogg', error: false });
+    expect(evalVocal('/game/vocal/broken.mp3', { code: 4 })).toEqual({ asset: null, raw: '/game/vocal/broken.mp3', error: true });
+    expect(evalVocal('https://evil.example/game/vocal/a.mp3')).toEqual({ asset: null, raw: 'https://evil.example/game/vocal/a.mp3', error: false });
+  } finally {
+    if (prevDoc === undefined) delete g.document; else g.document = prevDoc;
+    if (prevLoc === undefined) delete g.location; else g.location = prevLoc;
+  }
+});
+
+it('isolates jump/vars in expectationId, accepts direct-jump rechecks, and guards VOCAL_MISMATCH by VOCAL_UNVERIFIED', () => {
+  const vocalSpec = expectations.parse([{ text: '雨。', vocal: 'p1.mp3' }]);
+  const jump = { scene: 'ch2.txt', line: 4 };
+  const vars = [{ key: 'flag', value: 1 }];
+
+  // Backward compatibility when optional args are omitted.
+  expect(expectationId(vocalSpec)).toBe(createHash('sha256').update(JSON.stringify(vocalSpec)).digest('hex'));
+  expect(expectationId(vocalSpec, [], jump)).not.toBe(expectationId(vocalSpec));
+  expect(expectationId(vocalSpec, [], jump, vars)).not.toBe(expectationId(vocalSpec, [], jump));
+  expect(() => priorPages({ pages: [], expectationId: expectationId(vocalSpec, [], jump) }, vocalSpec, [], jump, vars)).toThrow();
+
+  const makePage = (evidence: string, vocal: { asset: string | null; carriedOver: boolean; error: boolean }) => {
+    const stage = checkStage([], null, 0, vocalSpec[0], { vocal });
+    return {
+      page: 1, text: '雨。', speaker: '林',
+      source: { status: 'unique', evidence, candidates: [{ path: 'ch2.txt', line: 4 }] },
+      issues: stage.failures.map(f => f.code),
+      stage,
+    };
+  };
+  const before = priorPages(
+    { pages: [makePage('direct-jump', { asset: 'wrong.mp3', carriedOver: false, error: false })], expectationId: expectationId(vocalSpec, [], jump, vars) },
+    vocalSpec, [], jump, vars,
+  );
+  expect(comparePages(before, [makePage('direct-jump', { asset: 'p1.mp3', carriedOver: false, error: false })]).resolved).toHaveLength(1);
+  expect(comparePages(before, [makePage('linear-prefix', { asset: 'p1.mp3', carriedOver: false, error: false })]).unverified).toHaveLength(1);
+  expect(comparePages(before, [makePage('direct-jump', { asset: null, carriedOver: false, error: true })]).unverified).toHaveLength(1);
 });

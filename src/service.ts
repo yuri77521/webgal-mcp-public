@@ -50,10 +50,13 @@ export const UNUSED_ASSET_LIMITS = Object.freeze({
 export interface UnusedAssetsInput {
   kinds?: AssetMediaKind[];
   prefix?: string;
+  cursor?: string;
+  limit?: number;
 }
 
 export interface UnusedAssetEntry {
   path: string;
+  relativePath: string;
   kind: AssetMediaKind;
   bytes: number;
   revision: string | null;
@@ -64,11 +67,54 @@ export interface UnusedAssetsReport {
   unused: UnusedAssetEntry[];
   totalBytes: number;
   totalCount: number;
+  hasMore: boolean;
+  nextCursor?: string;
   coverage: ReferenceCoverage & {
     truncated: boolean;
     hashesSkipped: number;
     hashedBytes: number;
   };
+}
+
+function encodeUnusedCursor(key: string, snapshot: string, offset: number): string {
+  return Buffer.from(JSON.stringify({ key, snapshot, offset }), 'utf8').toString('base64url');
+}
+
+function decodeUnusedCursor(cursor: string, expectedKey: string): { snapshot: string; offset: number } {
+  if (
+    typeof cursor !== 'string'
+    || cursor.length === 0
+    || cursor.length > 1024
+    || !/^[A-Za-z0-9_-]+$/.test(cursor)
+  ) {
+    throw new AppError('INVALID_ARGUMENT', 'The cursor is invalid.');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+  } catch {
+    throw new AppError('INVALID_ARGUMENT', 'The cursor is invalid.');
+  }
+  if (
+    typeof parsed !== 'object'
+    || parsed === null
+    || Array.isArray(parsed)
+    || Object.keys(parsed).length !== 3
+  ) {
+    throw new AppError('INVALID_ARGUMENT', 'The cursor is invalid.');
+  }
+  const value = parsed as Record<string, unknown>;
+  if (
+    value.key !== expectedKey
+    || typeof value.snapshot !== 'string'
+    || !/^[a-f0-9]{64}$/.test(value.snapshot)
+    || typeof value.offset !== 'number'
+    || !Number.isSafeInteger(value.offset)
+    || value.offset < 0
+  ) {
+    throw new AppError('INVALID_ARGUMENT', 'The cursor is invalid for this query.');
+  }
+  return { snapshot: value.snapshot, offset: value.offset };
 }
 
 function casefoldForPlatform(value: string): string {
@@ -309,12 +355,17 @@ export class ReadService {
     const files = [];
     const missingKinds: AssetKind[] = [];
     for (const item of kinds) {
-      const listing = await optionalFiles(project, `game/${ASSET_DIRS[item]}`);
+      const dir = `game/${ASSET_DIRS[item]}`;
+      const listing = await optionalFiles(project, dir);
       if (listing.missing) {
         if (kind) throw new AppError('FILE_NOT_FOUND', 'The requested asset directory was not found.');
         missingKinds.push(item);
       }
-      files.push(...listing.files.map(file => ({ ...file, kind: item })));
+      files.push(...listing.files.map(file => ({
+        ...file,
+        kind: item,
+        relativePath: file.path.slice(dir.length + 1),
+      })));
       if (files.length > LIMITS.entries) throw new AppError('LIMIT_EXCEEDED', 'Too many assets. Select a kind.');
     }
     return { ...page(files, `assets:${projectId}:${kind ?? 'all'}`, input), missingKinds };
@@ -336,9 +387,18 @@ export class ReadService {
     }
     const prefix = validateAssetPrefix(options.prefix);
     const foldedPrefix = prefix === undefined ? undefined : casefoldForPlatform(prefix);
+    const limit = options.limit ?? UNUSED_ASSET_LIMITS.maxItems;
+    if (!Number.isInteger(limit) || limit < 1 || limit > UNUSED_ASSET_LIMITS.maxItems) {
+      throw new AppError('INVALID_ARGUMENT', `limit must be an integer between 1 and ${UNUSED_ASSET_LIMITS.maxItems}.`);
+    }
+    const queryKey = createHash('sha256')
+      .update(JSON.stringify({ projectId, kinds: [...requestedKinds].sort(), prefix: prefix ?? '' }))
+      .digest('hex')
+      .slice(0, 16);
+    const parsedCursor = options.cursor !== undefined ? decodeUnusedCursor(options.cursor, queryKey) : null;
 
     await directory(project.root, 'game');
-    const candidates: Array<{ path: string; kind: AssetMediaKind; size: number }> = [];
+    const candidates: Array<{ path: string; relativePath: string; kind: AssetMediaKind; size: number }> = [];
     for (const kind of requestedKinds) {
       checkpoint();
       const dir = `game/${kind}`;
@@ -356,7 +416,7 @@ export class ReadService {
         if (foldedPrefix !== undefined && !casefoldForPlatform(relToKind).startsWith(foldedPrefix)) {
           continue;
         }
-        candidates.push({ path: file.path, kind, size: file.size });
+        candidates.push({ path: file.path, relativePath: relToKind, kind, size: file.size });
       }
     }
 
@@ -365,15 +425,28 @@ export class ReadService {
       .filter(candidate => !isPathReferenced(index, candidate.path).referenced)
       .sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
 
+    const snapshot = createHash('sha256')
+      .update(JSON.stringify(matchedUnused.map(item => item.path)))
+      .digest('hex');
+    if (parsedCursor !== null && parsedCursor.snapshot !== snapshot) {
+      throw new AppError('INVALID_ARGUMENT', 'The unused asset list changed since the cursor was issued. Restart the scan.');
+    }
+    const offset = parsedCursor?.offset ?? 0;
+    if (offset > matchedUnused.length) {
+      throw new AppError('INVALID_ARGUMENT', 'The cursor offset exceeds the current unused asset count.');
+    }
+
     const totalCount = matchedUnused.length;
     const totalBytes = matchedUnused.reduce((sum, item) => sum + item.size, 0);
+    const pageEnd = Math.min(offset + limit, matchedUnused.length);
+    const hasMore = pageEnd < matchedUnused.length;
 
     let hashedBytes = 0;
     let hashesSkipped = 0;
-    let truncated = matchedUnused.length > UNUSED_ASSET_LIMITS.maxItems;
+    let truncated = index.coverage.sceneCount < index.coverage.totalSceneCount;
     const unused: UnusedAssetEntry[] = [];
 
-    for (const item of matchedUnused.slice(0, UNUSED_ASSET_LIMITS.maxItems)) {
+    for (const item of matchedUnused.slice(offset, pageEnd)) {
       if (
         item.size > UNUSED_ASSET_LIMITS.maxSingleFileBytes
         || hashedBytes + item.size > UNUSED_ASSET_LIMITS.maxHashedBytes
@@ -381,18 +454,36 @@ export class ReadService {
       ) {
         hashesSkipped += 1;
         truncated = true;
-        unused.push({ path: item.path, kind: item.kind, bytes: item.size, revision: null });
+        unused.push({
+          path: item.path,
+          relativePath: item.relativePath,
+          kind: item.kind,
+          bytes: item.size,
+          revision: null,
+        });
         continue;
       }
       const hashed = await streamSha256(project.root, item.path, UNUSED_ASSET_LIMITS.maxSingleFileBytes);
       if (!hashed) {
         hashesSkipped += 1;
         truncated = true;
-        unused.push({ path: item.path, kind: item.kind, bytes: item.size, revision: null });
+        unused.push({
+          path: item.path,
+          relativePath: item.relativePath,
+          kind: item.kind,
+          bytes: item.size,
+          revision: null,
+        });
         continue;
       }
       hashedBytes += hashed.bytesRead;
-      unused.push({ path: item.path, kind: item.kind, bytes: item.size, revision: hashed.revision });
+      unused.push({
+        path: item.path,
+        relativePath: item.relativePath,
+        kind: item.kind,
+        bytes: item.size,
+        revision: hashed.revision,
+      });
     }
 
     return {
@@ -400,6 +491,8 @@ export class ReadService {
       unused,
       totalBytes,
       totalCount,
+      hasMore,
+      ...(hasMore ? { nextCursor: encodeUnusedCursor(queryKey, snapshot, pageEnd) } : {}),
       coverage: {
         ...index.coverage,
         truncated,

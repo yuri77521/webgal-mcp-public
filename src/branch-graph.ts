@@ -103,12 +103,50 @@ export const BRANCH_ANALYZE_LIMITS = Object.freeze({
   detailBytes: 128 * 1024,
   maxFindings: 256,
   maxEndings: 128,
+  maxRoutes: 32,
+  maxChoicesPerRoute: 20,
 });
+
+const MAX_CALL_STACK = 16;
+const MAX_CHOICE_TEXT_CHARS = 120;
+const MAX_ROUTE_VISITED_STATES = 20_000;
+const TRACE_UNSAFE_COMMANDS = new Set([
+  'if',
+  'getUserInput',
+  'chooseLabel',
+  'jump',
+  'call',
+]);
+const TRACE_UNSAFE_ARGS = new Set(['when', 'concat', 'continue', 'notend']);
 
 export interface BranchAnalyzeInput {
   entryScene?: string;
   limit?: number;
   includeGraph?: boolean;
+  includeRoutes?: boolean;
+}
+
+export interface BranchRouteStep {
+  scene: string;
+  line: number;
+  index: number;
+  text: string;
+  command: 'choose' | 'chooseLabel';
+  guarded: boolean;
+  indexMayShift: boolean;
+}
+
+export interface BranchRoute {
+  target: {
+    kind: 'ending' | 'dead_end';
+    scene: string;
+    line: number | null;
+  };
+  choices: number[];
+  steps: BranchRouteStep[];
+  guarded: boolean;
+  indexMayShift: boolean;
+  traceCompatible: boolean;
 }
 
 export type BranchFindingCode =
@@ -177,6 +215,8 @@ export interface BranchAnalyzeReport {
     detailBytes: number;
     maxFindings: number;
     maxEndings: number;
+    maxRoutes: number;
+    maxChoicesPerRoute: number;
   };
   stopReason: BranchStopReason | null;
   inventoryError: string | null;
@@ -209,6 +249,8 @@ export interface BranchAnalyzeReport {
   endings: BranchEnding[];
   findings: BranchFinding[];
   edges?: BranchEdge[];
+  routes?: BranchRoute[];
+  routesTruncated?: boolean;
   limitations: string[];
 }
 
@@ -233,6 +275,14 @@ interface CfgEdge {
   isChoice: boolean;
   isCall: boolean;
   choiceCost: 0 | 1;
+  clearsCallStack?: boolean;
+  chooseTraceUnsafe?: boolean;
+  choiceIndex?: number;
+  choiceText?: string;
+  choiceKind?: 'choose' | 'chooseLabel';
+  hasShowCondition?: boolean;
+  priorHasShowCondition?: boolean;
+  choiceLine?: number;
 }
 
 interface CfgBlock {
@@ -243,7 +293,10 @@ interface CfgBlock {
   edges: CfgEdge[];
   hasEnd: boolean;
   hasReturn: boolean;
+  hasGuardedReturn: boolean;
   hasDynamicJump: boolean;
+  hasDynamicCall: boolean;
+  traceUnsafe?: boolean;
   fallsOffEof: boolean;
 }
 
@@ -257,6 +310,14 @@ interface PendingSceneEdge {
   isChoice: boolean;
   isCall: boolean;
   choiceCost: 0 | 1;
+  clearsCallStack?: boolean;
+  chooseTraceUnsafe?: boolean;
+  choiceIndex?: number;
+  choiceText?: string;
+  choiceKind?: 'choose' | 'chooseLabel';
+  hasShowCondition?: boolean;
+  priorHasShowCondition?: boolean;
+  choiceLine?: number;
 }
 
 interface PendingLabelEdge {
@@ -267,6 +328,13 @@ interface PendingLabelEdge {
   guarded: boolean;
   isChoice: boolean;
   choiceCost: 0 | 1;
+  chooseTraceUnsafe?: boolean;
+  choiceIndex?: number;
+  choiceText?: string;
+  choiceKind?: 'choose' | 'chooseLabel';
+  hasShowCondition?: boolean;
+  priorHasShowCondition?: boolean;
+  choiceLine?: number;
 }
 
 interface RawEnding {
@@ -310,6 +378,41 @@ function isRemoteUrl(value: string): boolean {
 
 function hasDynamicToken(value: string): boolean {
   return hasUnescapedBraces(value);
+}
+
+function isSentenceTraceUnsafe(sentence: ParsedSentence, commandName: string): boolean {
+  if (TRACE_UNSAFE_COMMANDS.has(commandName)) {
+    return true;
+  }
+  if (commandName === 'callScene' && sentence.args.some((arg) => arg.key !== 'next')) {
+    return true;
+  }
+  if (hasDynamicToken(sentence.content)) {
+    return true;
+  }
+  return sentence.args.some(
+    (arg) =>
+      TRACE_UNSAFE_ARGS.has(arg.key)
+      || (arg.key === 'next' && sentence.command === 0)
+      || (typeof arg.value === 'string' && hasDynamicToken(arg.value)),
+  );
+}
+
+// Mirrors parseChooseOptions() in src/playtest/source.ts.
+function isChooseBodyTraceSafe(raw: string): boolean {
+  if (!raw.trim()) return false;
+  const parts = raw.split(/(?<!\\)\|/);
+  for (const part of parts) {
+    if (!part || part.includes('->') || part.includes('{') || part.includes('}')) {
+      return false;
+    }
+    const pieces = part.split(/(?<!\\):/);
+    if (pieces.length !== 2) return false;
+    const text = pieces[0].replace(/\\([|:])/g, '$1').trim();
+    const target = pieces[1].replace(/\\([|:])/g, '$1').trim();
+    if (!text || !target) return false;
+  }
+  return parts.length > 0;
 }
 
 function hasUnescapedBraces(value: string): boolean {
@@ -485,12 +588,18 @@ function findMatchingDelimiter(text: string, openIdx: number, openChar: string, 
 
 function extractLeadingConditions(optionText: string): {
   conditions: string[];
+  hasShowCondition: boolean;
+  hasEnableCondition: boolean;
   rest: string;
 } {
   const conditions: string[] = [];
+  let hasShowCondition = false;
+  let hasEnableCondition = false;
   let rest = optionText.trimStart();
   while (rest.length > 0 && (rest[0] === '(' || rest[0] === '[')) {
     const groupConditions: string[] = [];
+    let groupHasShow = false;
+    let groupHasEnable = false;
     let cursor = 0;
     while (cursor < rest.length) {
       while (cursor < rest.length && /\s/.test(rest[cursor])) {
@@ -503,9 +612,17 @@ function extractLeadingConditions(optionText: string): {
       const closeChar = openChar === '(' ? ')' : ']';
       const closeIdx = findMatchingDelimiter(rest, cursor, openChar, closeChar);
       if (closeIdx < 0) {
-        return { conditions, rest };
+        return { conditions, hasShowCondition, hasEnableCondition, rest };
       }
-      groupConditions.push(rest.slice(cursor + 1, closeIdx).trim());
+      const inner = rest.slice(cursor + 1, closeIdx).trim();
+      groupConditions.push(inner);
+      if (inner.length > 0) {
+        if (openChar === '(') {
+          groupHasShow = true;
+        } else {
+          groupHasEnable = true;
+        }
+      }
       cursor = closeIdx + 1;
     }
     const afterGroups = rest.slice(cursor);
@@ -518,9 +635,11 @@ function extractLeadingConditions(optionText: string): {
         conditions.push(cond);
       }
     }
+    if (groupHasShow) hasShowCondition = true;
+    if (groupHasEnable) hasEnableCondition = true;
     rest = afterGroups.slice(arrowMatch[0].length);
   }
-  return { conditions, rest };
+  return { conditions, hasShowCondition, hasEnableCondition, rest };
 }
 
 function findAssignmentEquals(text: string): number {
@@ -782,6 +901,312 @@ function compareFindings(a: BranchFinding, b: BranchFinding): number {
   return a.message < b.message ? -1 : a.message > b.message ? 1 : 0;
 }
 
+function compareCfgEdgesForRoutes(a: CfgEdge, b: CfgEdge): number {
+  const aUnsafe = a.guarded || a.chooseTraceUnsafe || a.priorHasShowCondition ? 1 : 0;
+  const bUnsafe = b.guarded || b.chooseTraceUnsafe || b.priorHasShowCondition ? 1 : 0;
+  if (aUnsafe !== bUnsafe) return aUnsafe - bUnsafe;
+  const ia = a.choiceIndex ?? 0;
+  const ib = b.choiceIndex ?? 0;
+  if (ia !== ib) return ia - ib;
+  return a.to < b.to ? -1 : a.to > b.to ? 1 : 0;
+}
+
+function routeVisitKey(blockId: string, callStack: string[], unsafePath: boolean): string {
+  return `${blockId}\n${callStack.join('\0')}\n${unsafePath ? 1 : 0}`;
+}
+
+interface RouteSearchState {
+  blockId: string;
+  callStack: string[];
+  steps: BranchRouteStep[];
+  unsafePath: boolean;
+}
+
+function synthesizeRoutes(
+  entryBlockId: string,
+  blocksById: Map<string, CfgBlock>,
+  endingByBlockId: Map<string, RawEnding>,
+  isTimeUp: () => boolean,
+): { routes: BranchRoute[]; routesTruncated: boolean; timedOut: boolean } {
+  const routes: BranchRoute[] = [];
+  const emittedIndexByKey = new Map<string, number>();
+  const visited = new Set<string>();
+  let routesTruncated = false;
+  let timedOut = false;
+
+  let currentLayer: RouteSearchState[] = [
+    { blockId: entryBlockId, callStack: [], steps: [], unsafePath: false },
+  ];
+  let depth = 0;
+
+  const tryEmitRoute = (
+    target: BranchRoute['target'],
+    state: RouteSearchState,
+    targetGuarded: boolean,
+  ): boolean => {
+    const choices = state.steps.map((step) => step.index);
+    const dedupKey = `${target.kind}\0${target.scene}\0${target.line ?? ''}\0${choices.join(',')}`;
+    const guarded = state.steps.some((step) => step.guarded);
+    const indexMayShift = state.steps.some((step) => step.indexMayShift);
+    const traceCompatible =
+      !state.unsafePath
+      && !targetGuarded
+      && state.steps.every(
+        (step) => step.command === 'choose' && !step.guarded && !step.indexMayShift,
+      );
+    const existingIdx = emittedIndexByKey.get(dedupKey);
+    if (existingIdx !== undefined) {
+      if (!routes[existingIdx].traceCompatible && traceCompatible) {
+        routes[existingIdx] = {
+          target,
+          choices,
+          steps: state.steps,
+          guarded,
+          indexMayShift,
+          traceCompatible,
+        };
+      }
+      return true;
+    }
+    if (routes.length >= BRANCH_ANALYZE_LIMITS.maxRoutes) {
+      routesTruncated = true;
+      return false;
+    }
+    emittedIndexByKey.set(dedupKey, routes.length);
+    routes.push({
+      target,
+      choices,
+      steps: state.steps,
+      guarded,
+      indexMayShift,
+      traceCompatible,
+    });
+    return true;
+  };
+
+  outer: while (currentLayer.length > 0) {
+    if (isTimeUp()) {
+      routesTruncated = true;
+      timedOut = true;
+      break;
+    }
+    const nextLayer: RouteSearchState[] = [];
+    let head = 0;
+
+    while (head < currentLayer.length) {
+      if (isTimeUp()) {
+        routesTruncated = true;
+        timedOut = true;
+        break outer;
+      }
+      const state = currentLayer[head++];
+      const visitKey = routeVisitKey(state.blockId, state.callStack, state.unsafePath);
+      if (visited.has(visitKey)) {
+        continue;
+      }
+      if (visited.size >= MAX_ROUTE_VISITED_STATES) {
+        routesTruncated = true;
+        break outer;
+      }
+      visited.add(visitKey);
+
+      const block = blocksById.get(state.blockId);
+      if (!block) {
+        continue;
+      }
+
+      const blockUnsafe =
+        state.unsafePath
+        || Boolean(block.traceUnsafe)
+        || block.hasDynamicJump
+        || block.hasDynamicCall;
+
+      if (block.hasEnd) {
+        const ending = endingByBlockId.get(block.id);
+        const target: BranchRoute['target'] = {
+          kind: 'ending',
+          scene: block.scene,
+          line: ending?.line ?? block.line,
+        };
+        if (!tryEmitRoute(target, { ...state, unsafePath: blockUnsafe }, Boolean(ending?.guarded))) {
+          break outer;
+        }
+      }
+
+      if (block.hasReturn && state.callStack.length > 0) {
+        const returnTo = state.callStack[state.callStack.length - 1];
+        const nextStack = state.callStack.slice(0, -1);
+        const nextUnsafe = blockUnsafe || block.hasGuardedReturn;
+        const nextKey = routeVisitKey(returnTo, nextStack, nextUnsafe);
+        if (!visited.has(nextKey)) {
+          currentLayer.push({
+            blockId: returnTo,
+            callStack: nextStack,
+            steps: state.steps,
+            unsafePath: nextUnsafe,
+          });
+        }
+      }
+
+      if (block.fallsOffEof) {
+        if (state.callStack.length > 0) {
+          const returnTo = state.callStack[state.callStack.length - 1];
+          const nextStack = state.callStack.slice(0, -1);
+          // PlaybackSources.trace() stops at EOF rather than implicitly returning.
+          const nextUnsafe = true;
+          const nextKey = routeVisitKey(returnTo, nextStack, nextUnsafe);
+          if (!visited.has(nextKey)) {
+            currentLayer.push({
+              blockId: returnTo,
+              callStack: nextStack,
+              steps: state.steps,
+              unsafePath: nextUnsafe,
+            });
+          }
+        } else {
+          const target: BranchRoute['target'] = {
+            kind: 'dead_end',
+            scene: block.scene,
+            line: block.line,
+          };
+          if (!tryEmitRoute(target, { ...state, unsafePath: blockUnsafe }, false)) {
+            break outer;
+          }
+        }
+      }
+
+      if (block.edges.length === 0) {
+        continue;
+      }
+
+      const sortedEdges = [...block.edges].sort(compareCfgEdgesForRoutes);
+      const callEdges = sortedEdges.filter((edge) => edge.isCall);
+
+      if (callEdges.length > 0) {
+        const continuationEdges = sortedEdges.filter((edge) => !edge.isCall && !edge.isChoice);
+        const continuationBlockId = continuationEdges[0]?.to;
+        let hasGuardedCall = false;
+        let skippedDeepCall = false;
+
+        for (const callEdge of callEdges) {
+          if (callEdge.guarded) {
+            hasGuardedCall = true;
+          }
+          if (continuationBlockId !== undefined && state.callStack.length >= MAX_CALL_STACK) {
+            routesTruncated = true;
+            skippedDeepCall = true;
+            continue;
+          }
+          const nextStack =
+            continuationBlockId !== undefined
+              ? [...state.callStack, continuationBlockId]
+              : state.callStack;
+          const nextUnsafe = blockUnsafe || callEdge.guarded;
+          const nextKey = routeVisitKey(callEdge.to, nextStack, nextUnsafe);
+          if (!visited.has(nextKey)) {
+            currentLayer.push({
+              blockId: callEdge.to,
+              callStack: nextStack,
+              steps: state.steps,
+              unsafePath: nextUnsafe,
+            });
+          }
+        }
+
+        // Only traverse directly past callScene when the call is guarded (or capped).
+        if ((hasGuardedCall || skippedDeepCall) && continuationBlockId !== undefined) {
+          const nextUnsafe = true;
+          const nextKey = routeVisitKey(continuationBlockId, state.callStack, nextUnsafe);
+          if (!visited.has(nextKey)) {
+            currentLayer.push({
+              blockId: continuationBlockId,
+              callStack: state.callStack,
+              steps: state.steps,
+              unsafePath: nextUnsafe,
+            });
+          }
+        }
+        continue;
+      }
+
+      for (const edge of sortedEdges) {
+        const nextStack = edge.clearsCallStack ? [] : state.callStack;
+        const nextUnsafe =
+          blockUnsafe
+          || Boolean(edge.chooseTraceUnsafe)
+          || (edge.guarded && !edge.isChoice);
+        if (edge.isChoice && edge.choiceCost === 1) {
+          if (depth >= BRANCH_ANALYZE_LIMITS.maxChoicesPerRoute) {
+            routesTruncated = true;
+            continue;
+          }
+          const stepUnsafe = nextUnsafe || edge.guarded || Boolean(edge.priorHasShowCondition) || edge.choiceKind !== 'choose';
+          const nextKey = routeVisitKey(edge.to, nextStack, stepUnsafe);
+          if (visited.has(nextKey)) {
+            continue;
+          }
+          const step: BranchRouteStep = {
+            scene: block.scene,
+            line: edge.choiceLine ?? block.line,
+            index: edge.choiceIndex ?? 1,
+            text: edge.choiceText ?? '',
+            command: edge.choiceKind ?? 'choose',
+            guarded: edge.guarded,
+            indexMayShift: Boolean(edge.priorHasShowCondition),
+          };
+          nextLayer.push({
+            blockId: edge.to,
+            callStack: nextStack,
+            steps: [...state.steps, step],
+            unsafePath: stepUnsafe,
+          });
+        } else {
+          const nextKey = routeVisitKey(edge.to, nextStack, nextUnsafe);
+          if (!visited.has(nextKey)) {
+            currentLayer.push({
+              blockId: edge.to,
+              callStack: nextStack,
+              steps: state.steps,
+              unsafePath: nextUnsafe,
+            });
+          }
+        }
+      }
+    }
+
+    if (routes.length >= BRANCH_ANALYZE_LIMITS.maxRoutes && nextLayer.length > 0) {
+      routesTruncated = true;
+      break;
+    }
+    depth += 1;
+    // Release the finished layer before advancing.
+    currentLayer.length = 0;
+    currentLayer = nextLayer;
+  }
+
+  currentLayer.length = 0;
+
+  routes.sort((a, b) => {
+    if (a.choices.length !== b.choices.length) {
+      return a.choices.length - b.choices.length;
+    }
+    for (let i = 0; i < a.choices.length; i += 1) {
+      if (a.choices[i] !== b.choices[i]) {
+        return a.choices[i] - b.choices[i];
+      }
+    }
+    if (a.target.kind !== b.target.kind) {
+      return a.target.kind < b.target.kind ? -1 : 1;
+    }
+    if (a.target.scene !== b.target.scene) {
+      return a.target.scene < b.target.scene ? -1 : 1;
+    }
+    return (a.target.line ?? 0) - (b.target.line ?? 0);
+  });
+
+  return { routes, routesTruncated, timedOut };
+}
+
 export async function analyzeBranchGraph(
   project: ProjectConfig,
   input: BranchAnalyzeInput = {},
@@ -809,6 +1234,7 @@ export async function analyzeBranchGraph(
   }
 
   const includeGraph = Boolean(input.includeGraph);
+  const includeRoutes = Boolean(input.includeRoutes);
   const limitations: string[] = [
     'Static control-flow and variable analysis only; runtime expressions and dynamic targets are not evaluated.',
   ];
@@ -819,6 +1245,7 @@ export async function analyzeBranchGraph(
   let totalScenes: number | null = null;
   let incompleteScenes = 0;
   let skippedScenes = 0;
+  const incompleteScenePaths = new Set<string>();
 
   function checkpoint(): void {
     if (performance.now() - start >= BRANCH_ANALYZE_LIMITS.timeMs) {
@@ -865,6 +1292,7 @@ export async function analyzeBranchGraph(
     endings: [],
     findings: [],
     ...(includeGraph ? { edges: [] } : {}),
+    ...(includeRoutes ? { routes: [], routesTruncated: false } : {}),
     limitations,
   });
 
@@ -943,7 +1371,10 @@ export async function analyzeBranchGraph(
       edges: [],
       hasEnd: false,
       hasReturn: false,
+      hasGuardedReturn: false,
       hasDynamicJump: false,
+      hasDynamicCall: false,
+      traceUnsafe: false,
       fallsOffEof: false,
     };
     blocksById.set(id, block);
@@ -1032,6 +1463,7 @@ export async function analyzeBranchGraph(
         break;
       }
       incompleteScenes += 1;
+      incompleteScenePaths.add(scenePath);
       limitations.push(`Scene "${scenePath}" could not be read (${code}).`);
       continue;
     }
@@ -1055,6 +1487,8 @@ export async function analyzeBranchGraph(
     scenes.set(scenePath, sceneRecord);
 
     let currentBlock: CfgBlock | null = entryBlock;
+    let hasDuplicateLabel = false;
+    const seenLabelNames = new Set<string>();
     const pushNewBlock = (line: number, labelName?: string): CfgBlock => {
       const b = createBlock(scenePath, line, labelName);
       sceneRecord.blocks.push(b);
@@ -1099,6 +1533,9 @@ export async function analyzeBranchGraph(
       if (commandName === 'label') {
         const labelName = sentence.content.trim();
         const labelBlock = pushNewBlock(line, labelName || undefined);
+        if (isSentenceTraceUnsafe(sentence, commandName)) {
+          labelBlock.traceUnsafe = true;
+        }
         if (currentBlock) {
           currentBlock.edges.push({
             from: currentBlock.id,
@@ -1116,6 +1553,11 @@ export async function analyzeBranchGraph(
             line,
             blockId: labelBlock.id,
           });
+          if (seenLabelNames.has(labelName)) {
+            hasDuplicateLabel = true;
+          } else {
+            seenLabelNames.add(labelName);
+          }
           if (!sceneRecord.labelMap.has(labelName)) {
             sceneRecord.labelMap.set(labelName, labelBlock.id);
           }
@@ -1128,6 +1570,10 @@ export async function analyzeBranchGraph(
       // unlinked block so endings inside them report reachable: false.
       if (currentBlock === null) {
         currentBlock = pushNewBlock(line);
+      }
+
+      if (isSentenceTraceUnsafe(sentence, commandName)) {
+        currentBlock.traceUnsafe = true;
       }
 
       if (commandName === 'setVar') {
@@ -1176,23 +1622,41 @@ export async function analyzeBranchGraph(
               : '';
         const options = splitUnescaped(rawBody, '|');
         let optionCount = 0;
+        let validOptionCount = 0;
+        let seenPriorShowCondition = false;
+        let chooseTraceUnsafe =
+          commandName === 'chooseLabel' || !isChooseBodyTraceSafe(rawBody);
 
         for (const rawOption of options) {
           const trimmedOption = rawOption.trim();
           if (trimmedOption === '') continue;
-          const { conditions, rest } = extractLeadingConditions(trimmedOption);
+          const { conditions, hasShowCondition, rest } = extractLeadingConditions(trimmedOption);
           const optionGuarded = conditions.length > 0;
           for (const cond of conditions) {
             recordExprReads(cond, scenePath, line);
           }
 
           const optColon = findFirstUnescapedColon(rest);
-          const display = optColon >= 0 ? rest.slice(0, optColon).trim() : rest.trim();
+          const display = (optColon >= 0 ? rest.slice(0, optColon) : rest).trim();
+          const choiceText = display.slice(0, MAX_CHOICE_TEXT_CHARS);
           const rawTarget = optColon >= 0 ? rest.slice(optColon + 1).trim() : '';
 
           recordInterpolationReads(display, scenePath, line);
-          if (rawTarget === '') continue;
+          if (rawTarget === '') {
+            optionCount += 1;
+            seenPriorShowCondition = true;
+            chooseTraceUnsafe = true;
+            continue;
+          }
           optionCount += 1;
+          validOptionCount += 1;
+          const choiceIndex = optionCount;
+          const choiceKind: 'choose' | 'chooseLabel' =
+            commandName === 'chooseLabel' ? 'chooseLabel' : 'choose';
+          const priorHasShowCondition = seenPriorShowCondition;
+          if (hasShowCondition) {
+            seenPriorShowCondition = true;
+          }
 
           if (hasDynamicToken(rawTarget)) {
             hasDynamicTargets = true;
@@ -1219,6 +1683,14 @@ export async function analyzeBranchGraph(
                 isChoice: true,
                 isCall: false,
                 choiceCost: 1,
+                clearsCallStack: true,
+                chooseTraceUnsafe,
+                choiceIndex,
+                choiceText,
+                choiceKind,
+                hasShowCondition,
+                priorHasShowCondition,
+                choiceLine: line,
               });
             } else {
               findings.push({
@@ -1241,6 +1713,13 @@ export async function analyzeBranchGraph(
               guarded: hasWhen || optionGuarded,
               isChoice: true,
               choiceCost: 1,
+              chooseTraceUnsafe,
+              choiceIndex,
+              choiceText,
+              choiceKind,
+              hasShowCondition,
+              priorHasShowCondition,
+              choiceLine: line,
             });
           }
         }
@@ -1256,7 +1735,7 @@ export async function analyzeBranchGraph(
             choiceCost: 0,
           });
           currentBlock = nextBlock;
-        } else if (optionCount > 0) {
+        } else if (validOptionCount > 0) {
           currentBlock = null;
         }
         continue;
@@ -1283,6 +1762,7 @@ export async function analyzeBranchGraph(
               isChoice: false,
               isCall: false,
               choiceCost: 0,
+              clearsCallStack: true,
             });
           } else {
             findings.push({
@@ -1334,6 +1814,7 @@ export async function analyzeBranchGraph(
         if (rawTarget !== '') {
           if (hasDynamicToken(rawTarget)) {
             hasDynamicTargets = true;
+            currentBlock.hasDynamicCall = true;
             recordInterpolationReads(rawTarget, scenePath, line);
           } else if (!isRemoteUrl(rawTarget)) {
             const resolved = resolveSceneTarget(rawTarget);
@@ -1349,6 +1830,7 @@ export async function analyzeBranchGraph(
                 isChoice: false,
                 isCall: true,
                 choiceCost: 0,
+                clearsCallStack: false,
               });
             } else {
               findings.push({
@@ -1424,6 +1906,7 @@ export async function analyzeBranchGraph(
         }
         currentBlock.hasReturn = true;
         if (hasWhen) {
+          currentBlock.hasGuardedReturn = true;
           const nextBlock = pushNewBlock(line);
           currentBlock.edges.push({
             from: currentBlock.id,
@@ -1481,6 +1964,11 @@ export async function analyzeBranchGraph(
     if (currentBlock !== null) {
       currentBlock.fallsOffEof = true;
     }
+    if (hasDuplicateLabel) {
+      for (const block of sceneRecord.blocks) {
+        block.traceUnsafe = true;
+      }
+    }
   }
 
   // Resolve deferred scene edges now that all analyzed scenes have entry blocks.
@@ -1496,6 +1984,14 @@ export async function analyzeBranchGraph(
       isChoice: edge.isChoice,
       isCall: edge.isCall,
       choiceCost: edge.choiceCost,
+      ...(edge.clearsCallStack !== undefined ? { clearsCallStack: edge.clearsCallStack } : {}),
+      ...(edge.chooseTraceUnsafe !== undefined ? { chooseTraceUnsafe: edge.chooseTraceUnsafe } : {}),
+      ...(edge.choiceIndex !== undefined ? { choiceIndex: edge.choiceIndex } : {}),
+      ...(edge.choiceText !== undefined ? { choiceText: edge.choiceText } : {}),
+      ...(edge.choiceKind !== undefined ? { choiceKind: edge.choiceKind } : {}),
+      ...(edge.hasShowCondition !== undefined ? { hasShowCondition: edge.hasShowCondition } : {}),
+      ...(edge.priorHasShowCondition !== undefined ? { priorHasShowCondition: edge.priorHasShowCondition } : {}),
+      ...(edge.choiceLine !== undefined ? { choiceLine: edge.choiceLine } : {}),
     });
     graphEdges.push({
       from: edge.fromScene,
@@ -1521,6 +2017,14 @@ export async function analyzeBranchGraph(
         isChoice: edge.isChoice,
         isCall: false,
         choiceCost: edge.choiceCost,
+        clearsCallStack: false,
+        ...(edge.chooseTraceUnsafe !== undefined ? { chooseTraceUnsafe: edge.chooseTraceUnsafe } : {}),
+        ...(edge.choiceIndex !== undefined ? { choiceIndex: edge.choiceIndex } : {}),
+        ...(edge.choiceText !== undefined ? { choiceText: edge.choiceText } : {}),
+        ...(edge.choiceKind !== undefined ? { choiceKind: edge.choiceKind } : {}),
+        ...(edge.hasShowCondition !== undefined ? { hasShowCondition: edge.hasShowCondition } : {}),
+        ...(edge.priorHasShowCondition !== undefined ? { priorHasShowCondition: edge.priorHasShowCondition } : {}),
+        ...(edge.choiceLine !== undefined ? { choiceLine: edge.choiceLine } : {}),
       });
     } else {
       findings.push({
@@ -1581,7 +2085,7 @@ export async function analyzeBranchGraph(
 
   const skipUnreachableScenes =
     skippedScenes > 0 || incompleteScenes > 0 || stopReason !== null || hasDynamicTargets;
-  const skipAllUnreachableLabels = incompleteScenes > 0 || stopReason !== null;
+  const skipAllUnreachableLabels = stopReason !== null;
   let suppressedDynamicLabelScenes = 0;
 
   if (entryRecord && skipUnreachableScenes && scenes.size > 0) {
@@ -1592,6 +2096,10 @@ export async function analyzeBranchGraph(
   if (entryRecord && skipAllUnreachableLabels && scenes.size > 0) {
     limitations.push(
       'Unreachable label detection was skipped due to incomplete analysis coverage.',
+    );
+  } else if (entryRecord && incompleteScenePaths.size > 0) {
+    limitations.push(
+      `Unreachable label detection was skipped for ${incompleteScenePaths.size} incomplete scene(s).`,
     );
   }
 
@@ -1607,7 +2115,11 @@ export async function analyzeBranchGraph(
           message: `Scene "${scenePath}" is not reachable from entry scene "${entryScene}".`,
         });
       }
-    } else if (reachableScenes.has(scenePath) && !skipAllUnreachableLabels) {
+    } else if (
+      reachableScenes.has(scenePath)
+      && !skipAllUnreachableLabels
+      && !incompleteScenePaths.has(scenePath)
+    ) {
       const hasReachableDynamicJump = record.blocks.some(
         (b) => b.hasDynamicJump && dist.has(b.id),
       );
@@ -1818,6 +2330,11 @@ export async function analyzeBranchGraph(
       'Dynamic variable names were written; variable flow results may be incomplete.',
     );
   }
+  if (incompleteScenes > 0 || skippedScenes > 0) {
+    limitations.push(
+      'Variable flow (VAR_UNDEFINED / VAR_UNUSED) may be incomplete because some scenes were skipped or exceeded sceneBytes.',
+    );
+  }
 
   findings.sort(compareFindings);
 
@@ -1894,6 +2411,45 @@ export async function analyzeBranchGraph(
     }
   }
 
+  let boundedRoutes: BranchRoute[] | undefined;
+  let routesTruncated: boolean | undefined;
+  if (includeRoutes) {
+    const endingByBlockId = new Map<string, RawEnding>();
+    for (const ending of rawEndings) {
+      if (!endingByBlockId.has(ending.blockId)) {
+        endingByBlockId.set(ending.blockId, ending);
+      }
+    }
+    if (entryRecord) {
+      const synthesized = synthesizeRoutes(
+        entryRecord.entryBlockId,
+        blocksById,
+        endingByBlockId,
+        () => performance.now() - start >= BRANCH_ANALYZE_LIMITS.timeMs,
+      );
+      if (synthesized.timedOut) {
+        stopReason ??= 'time_limit';
+        limitations.push('Route synthesis stopped early due to time limit.');
+      }
+      routesTruncated = synthesized.routesTruncated;
+      boundedRoutes = [];
+      for (const route of synthesized.routes) {
+        const cost = jsonBytes(route) + 1;
+        if (detailBytes + cost > BRANCH_ANALYZE_LIMITS.detailBytes) {
+          routesTruncated = true;
+          stopReason ??= 'report_limit';
+          limitations.push('Routes list truncated to stay within detailBytes budget.');
+          break;
+        }
+        boundedRoutes.push(route);
+        detailBytes += cost;
+      }
+    } else {
+      boundedRoutes = [];
+      routesTruncated = false;
+    }
+  }
+
   const complete =
     stopReason === null
     && incompleteScenes === 0
@@ -1940,6 +2496,7 @@ export async function analyzeBranchGraph(
     endings: boundedEndings,
     findings: boundedFindings,
     ...(includeGraph ? { edges: boundedEdges } : {}),
+    ...(includeRoutes ? { routes: boundedRoutes, routesTruncated } : {}),
     limitations,
   };
 }
