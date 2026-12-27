@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -520,7 +520,7 @@ describe('syncTerrePreview', () => {
 });
 
 async function createProjectRoot(): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'webgal-mcp-preview-sync-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'webgal-mcp-preview-sync-')));
   tempRoots.add(root);
   await mkdir(join(root, 'game', 'scene'), { recursive: true });
   return root;
