@@ -104,6 +104,7 @@ describe('inspectTerre', () => {
         openApi: 'unknown',
         readGameAssets: 'unknown',
         preview: 'unknown',
+        previewSync: 'unavailable',
       },
       mappingVerified: false,
       mappingStatus: 'unverified',
@@ -149,6 +150,7 @@ describe('inspectTerre', () => {
         openApi: 'available',
         readGameAssets: 'available',
         preview: 'unknown',
+        previewSync: 'unknown',
       },
       mappingVerified: true,
       mappingStatus: 'verified',
@@ -184,6 +186,7 @@ describe('inspectTerre', () => {
 
     expect(result.capabilities.readGameAssets).toBe('unavailable');
     expect(result.capabilities.preview).toBe('unavailable');
+    expect(result.capabilities.previewSync).toBe('unavailable');
     expect(result.mappingStatus).toBe('not_configured');
     expect(server.requests).toEqual(['/api/test', '/api-json']);
   });
@@ -422,6 +425,7 @@ describe('inspectTerre', () => {
     expect(result.connectionStatus).toBe('no_response');
     expect(result.mappingStatus).toBe('not_configured');
     expect(result.capabilities.apiTest).toBe('unavailable');
+    expect(result.capabilities.previewSync).toBe('unavailable');
     expect(result.compatibility).toBe('unknown');
   });
 

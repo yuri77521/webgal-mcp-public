@@ -177,8 +177,8 @@ describe('P1 real stdio read-only tool surface', () => {
 
   it('exposes the read tools and no mutation surface', async () => {
     const tools = (await client.listTools()).tools;
-    expect(tools.map(t => t.name).sort()).toEqual(['webgal_status', 'project_list', 'project_inspect', 'project_scan', 'scene_list', 'scene_read', 'scene_validate', 'asset_list', 'asset_inspect', 'asset_unused', 'live2d_model_discover', 'live2d_model_inspect', 'live2d_model_entries', 'game_config_read', 'preview_get_url'].sort());
-    expect(tools.every(t => t.annotations?.readOnlyHint === true && t.annotations?.destructiveHint === false)).toBe(true);
+    expect(tools.map(t => t.name).sort()).toEqual(['webgal_status', 'project_list', 'project_inspect', 'project_scan', 'branch_analyze', 'scene_list', 'scene_read', 'scene_validate', 'asset_list', 'asset_inspect', 'asset_unused', 'live2d_model_discover', 'live2d_model_inspect', 'live2d_model_entries', 'game_config_read', 'preview_get_url', 'preview_sync'].sort());
+    expect(tools.every(t => t.annotations?.destructiveHint === false && (t.name === 'preview_sync' ? t.annotations?.readOnlyHint === false : t.annotations?.readOnlyHint === true))).toBe(true);
     const status = await call('webgal_status');
     expect(status.data).toMatchObject({
       writable: false, editorState: 'unknown', writeToolsEnabled: false, handoffRequired: true,

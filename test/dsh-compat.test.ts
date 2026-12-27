@@ -20,6 +20,7 @@ const READ_ONLY_TOOLS = [
   'project_list',
   'project_inspect',
   'project_scan',
+  'branch_analyze',
   'scene_list',
   'scene_read',
   'scene_validate',
@@ -31,6 +32,10 @@ const READ_ONLY_TOOLS = [
   'live2d_model_entries',
   'game_config_read',
   'preview_get_url',
+] as const;
+
+const NON_DESTRUCTIVE_PREVIEW_TOOLS = [
+  'preview_sync',
 ] as const;
 
 const WRITE_READ_ONLY_TOOLS = [
@@ -273,7 +278,7 @@ describe('DeepSeek Harness (dsh) compatibility', () => {
     const probeTools = (await probe.client.listTools()).tools;
     await probe.client.close();
 
-    expect(probeTools).toHaveLength(25);
+    expect(probeTools).toHaveLength(27);
     expect(probe.stderr()).toBe('');
     expect(await pathExists(stateRoot)).toBe(false);
 
@@ -383,15 +388,16 @@ describe('DeepSeek Harness (dsh) compatibility', () => {
     expect(await pathExists(stateRoot)).toBe(false);
   });
 
-  it('passes static JSON Schema, naming, and annotation audits across all 25 tools for dsh + DeepSeek', async () => {
+  it('passes static JSON Schema, naming, and annotation audits across all 27 tools for dsh + DeepSeek', async () => {
     const stateRoot = path.join(temporary, 'state-schema-audit');
     const conn = await connectStdio({ args: [cli, '--config', configPath, '--state-root', stateRoot] });
     try {
       const tools = (await conn.client.listTools()).tools;
-      expect(tools).toHaveLength(25);
+      expect(tools).toHaveLength(27);
 
       const expectedAll = [
         ...READ_ONLY_TOOLS,
+        ...NON_DESTRUCTIVE_PREVIEW_TOOLS,
         ...WRITE_READ_ONLY_TOOLS,
         ...DESTRUCTIVE_WRITE_TOOLS,
         ...NON_DESTRUCTIVE_WRITE_TOOLS,

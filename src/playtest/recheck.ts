@@ -20,13 +20,14 @@ const baseline = z.object({
 });
 type Observed = z.infer<typeof page>;
 
-export function expectationId(expected: Expected[]) {
-  return createHash('sha256').update(JSON.stringify(expected)).digest('hex');
+export function expectationId(expected: Expected[], choices: number[] = []) {
+  const payload = choices.length ? { expected, choices } : expected;
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
-export function priorPages(input: unknown, expected: Expected[]) {
+export function priorPages(input: unknown, expected: Expected[], choices: number[] = []) {
   const report = baseline.parse(input);
-  if (report.expectationId !== expectationId(expected) || report.pages.length > expected.length ||
+  if (report.expectationId !== expectationId(expected, choices) || report.pages.length > expected.length ||
       report.pages.some((p, i) => p.page !== i + 1)) throw new Error('Unrelated playback report');
   return report.pages;
 }
@@ -42,18 +43,20 @@ export function comparePages(before: Observed[], after: Observed[]) {
   const current = findings(after);
   const has = (items: typeof old, f: typeof old[number]) =>
     items.some(o => o.page === f.page && o.code === f.code && JSON.stringify(o.ids) === JSON.stringify(f.ids));
+  const validEvidence = (e?: string) => e === 'linear-prefix' || e === 'traced-route';
   const unverified = old.filter(f => {
     const page = after[f.page - 1];
     if (!page) return true;
     const prior = before[f.page - 1];
     const a = prior.source, b = page.source;
     if (a.status !== 'unique' || b.status !== 'unique' ||
-        a.evidence !== 'linear-prefix' || b.evidence !== 'linear-prefix' ||
+        !validEvidence(a.evidence) || a.evidence !== b.evidence ||
         a.candidates.length !== 1 || b.candidates.length !== 1 ||
         a.candidates[0].path !== b.candidates[0].path || a.candidates[0].line !== b.candidates[0].line) return true;
     // A text/name fix may change that field. Other assertions need the same dialogue.
     if (f.code !== 'TEXT_MISMATCH' && prior.text !== page.text) return true;
     if (f.code !== 'SPEAKER_MISMATCH' && prior.speaker !== page.speaker) return true;
+    if (f.code === 'BGM_MISMATCH' && page.issues.includes('BGM_UNVERIFIED')) return true;
     if (!f.ids.length) return false;
     if (page.issues.includes('FIGURES_UNVERIFIED')) return true;
     // A missing or unrendered actor provides no evidence that their costume, kind, or position was fixed.

@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { chromium } from 'playwright-core';
-import { sample } from '../src/playtest/browser.js';
+import { readBgm, readChoices, sample } from '../src/playtest/browser.js';
 import { spawnSync, execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -9,6 +9,12 @@ import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
 import { allowed, checkFrame, expectations, previewTarget } from '../src/playtest/checks.js';
+
+// Two minimal valid MPEG-1 Layer III silent frames (128kbps, 44.1kHz, stereo)
+// so Chrome decodes mock BGM assets without setting HTMLMediaElement.error.
+const SILENT_MP3 = Buffer.alloc(834);
+SILENT_MP3[0] = 0xff; SILENT_MP3[1] = 0xfb; SILENT_MP3[2] = 0x90;
+SILENT_MP3[417] = 0xff; SILENT_MP3[418] = 0xfb; SILENT_MP3[419] = 0x90;
 
 it('scopes previews to loopback and one game directory', () => {
   const target = previewTarget('http://127.0.0.1:3001/games/测试/');
@@ -610,3 +616,372 @@ it.runIf(process.env.WEBGAL_TEST_CHROME === '1')('handles Spine .json, SDK netwo
     await rm(dir, { recursive: true, force: true });
   }
 }, 90000);
+
+it.runIf(process.env.WEBGAL_TEST_CHROME === '1')('navigates multi-path --choices, verifies traced-route & BGM assertions, and rejects mismatched --recheck routes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'webgal-choices-'));
+  const expectBgm = join(dir, 'expect-bgm.json');
+  const expectSilent = join(dir, 'expect-silent.json');
+  const expectMismatch = join(dir, 'expect-mismatch.json');
+  const priorPath = join(dir, 'prior.json');
+  await writeFile(expectBgm, JSON.stringify([
+    { text: '開場白', bgm: 'intro.mp3' },
+    { text: '進入乙線', bgm: 'routeB.mp3' },
+  ]));
+  await writeFile(expectSilent, JSON.stringify([
+    { text: '開場白', bgm: 'intro.mp3' },
+    { text: '進入乙線', bgm: '' },
+  ]));
+  await writeFile(expectMismatch, JSON.stringify([
+    { text: '開場白', bgm: 'intro.mp3' },
+    { text: '進入乙線', bgm: 'wrong.mp3' },
+  ]));
+
+  const server = createServer((req, res) => {
+    const rawPath = (req.url ?? '/').split('?')[0];
+    const silentRouteB = rawPath.startsWith('/games/silent/');
+    const reqPath = silentRouteB ? rawPath.slice('/games/silent'.length) : rawPath;
+    if (reqPath === '/game/scene/start.txt') {
+      return res.end('bgm:intro.mp3 -next;\n林:開場白;\nchoose:路線甲:routeA.txt|路線乙:routeB.txt;\n');
+    }
+    if (reqPath === '/game/scene/routeA.txt') {
+      return res.end('林:進入甲線;\n');
+    }
+    if (reqPath === '/game/scene/routeB.txt') {
+      return res.end('bgm:routeB.mp3 -next;\n林:進入乙線;\n');
+    }
+    if (reqPath.startsWith('/game/bgm/')) {
+      return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(SILENT_MP3);
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`
+      <style>
+        body { margin: 0; background: white; }
+        ._Choose_item_outer_ { display: inline-block; margin: 12px; }
+        ._Choose_item_ { padding: 12px 24px; background: #333; color: #fff; cursor: pointer; }
+      </style>
+      <audio id="currentBgm" src="./game/bgm/intro.mp3"></audio>
+      <div id="FullScreenClick" style="position:fixed;inset:0"></div>
+      <div id="textBoxMain"><div><span class="_zhanwei_x" id="0">開場白</span></div></div>
+      <div id="chooseContainer" style="position:fixed;top:120px;left:120px;z-index:10"></div>
+      <script>
+        fetch('game/scene/start.txt');
+        const box = document.getElementById('chooseContainer');
+        const glyph = document.querySelector('#textBoxMain span');
+        const bgm = document.getElementById('currentBgm');
+        document.getElementById('FullScreenClick').onclick = () => {
+          box.innerHTML =
+            '<div class="_Choose_item_outer_"><div class="_Choose_item_" data-route="routeA.txt">路線甲</div></div>' +
+            '<div class="_Choose_item_outer_"><div class="_Choose_item_" data-route="routeB.txt">路線乙</div></div>';
+          box.querySelectorAll('._Choose_item_').forEach(el => {
+            el.onclick = () => {
+              const route = el.dataset.route;
+              box.innerHTML = '';
+              fetch('game/scene/' + route).then(() => {
+                glyph.textContent = route === 'routeB.txt' ? '進入乙線' : '進入甲線';
+                if (${silentRouteB ? 'true' : 'false'}) bgm.setAttribute('src', '');
+                else bgm.setAttribute('src', route === 'routeB.txt' ? './game/bgm/routeB.mp3' : './game/bgm/intro.mp3');
+              });
+            };
+          });
+        };
+      </script>`);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('port');
+    const baseUrl = 'http://127.0.0.1:' + address.port + '/';
+    const run = (extraArgs: string[]) => promisify(execFile)(process.execPath,
+      ['dist/cli.js', 'playtest', '--url', baseUrl, ...extraArgs]).catch(e => ({ code: e.code, stdout: String(e.stdout), stderr: String(e.stderr) }));
+
+    // Route B with matching BGM passes and records traced-route + choicesTaken.
+    const okRun = await run(['--expect', expectBgm, '--choices', '2']);
+    const report = JSON.parse(okRun.stdout);
+    expect(report.ok).toBe(true);
+    expect(report.stop).toBe('limit');
+    expect(report.choices).toEqual([2]);
+    expect(report.choicesTaken).toEqual([{ afterPage: 1, index: 2, text: '路線乙', optionCount: 2 }]);
+    expect(report.pages[0].source).toMatchObject({ status: 'unique', evidence: 'linear-prefix', candidates: [{ path: 'start.txt', line: 2 }] });
+    expect(report.pages[0].stage.bgm).toBe('intro.mp3');
+    expect(report.pages[1].source).toMatchObject({ status: 'unique', evidence: 'traced-route', candidates: [{ path: 'routeB.txt', line: 2 }] });
+    expect(report.pages[1].stage.bgm).toBe('routeB.mp3');
+
+    // Wrong BGM fails with BGM_MISMATCH.
+    const mismatchRun = await run(['--expect', expectMismatch, '--choices', '2']);
+    const mismatchReport = JSON.parse(mismatchRun.stdout);
+    expect(mismatchReport.ok).toBe(false);
+    expect(mismatchReport.pages[1].issues).toContain('BGM_MISMATCH');
+
+    // Silent BGM (src="") is read as "" (never document.baseURI) and passes bgm: "".
+    // previewTarget() rejects query strings, so route silent mode via /games/silent/.
+    const silentRun = await promisify(execFile)(process.execPath,
+      ['dist/cli.js', 'playtest', '--url', baseUrl + 'games/silent/', '--expect', expectSilent, '--choices', '2']);
+    const silentReport = JSON.parse(silentRun.stdout);
+    expect(silentReport.ok).toBe(true);
+    expect(silentReport.pages[1].stage.bgm).toBe('');
+
+    // When routeB.mp3 is still playing against bgm: "", report BGM_MISMATCH.
+    const wrongSilentRun = await run(['--expect', expectSilent, '--choices', '2']);
+    expect(JSON.parse(wrongSilentRun.stdout).pages[1].issues).toContain('BGM_MISMATCH');
+
+    // Recheck rejects mismatched --choices route with exit code 2.
+    await writeFile(priorPath, okRun.stdout);
+    const badRecheck = await run(['--expect', expectBgm, '--choices', '1', '--recheck', priorPath]);
+    expect((badRecheck as { code?: number }).code).toBe(2);
+    expect(badRecheck.stdout).toBe('');
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 45000);
+
+it.runIf(process.env.WEBGAL_TEST_CHROME === '1')('handles silent bgm, choice_out_of_range, choice_disabled, and getUserInput inside #chooseContainer', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'webgal-choice-edges-'));
+  const silentSpec = join(dir, 'silent.json');
+  await writeFile(silentSpec, JSON.stringify([{ text: '靜音', bgm: '' }]));
+
+  const server = createServer((req, res) => {
+    const mode = req.url!.split('/')[2];
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`
+      <style>
+        body { margin: 0; background: white; }
+        ._Choose_item_outer_ { display: inline-block; margin: 12px; }
+        ._Choose_item_ { padding: 12px 24px; background: #333; color: #fff; cursor: pointer; }
+        ._Choose_item_disabled_ { opacity: 0.5; cursor: not-allowed; }
+      </style>
+      <audio id="currentBgm" src=""></audio>
+      <div id="FullScreenClick" style="position:fixed;inset:0"></div>
+      <div id="textBoxMain"><div><span class="_zhanwei_x" id="0">${mode === 'silent' ? '靜音' : '頁一'}</span></div></div>
+      <div id="chooseContainer" style="position:fixed;top:120px;left:120px;z-index:10"></div>
+      <script>
+        const mode = '${mode}';
+        const box = document.getElementById('chooseContainer');
+        document.getElementById('FullScreenClick').onclick = () => {
+          if (mode === 'out-of-range') {
+            box.innerHTML = '<div class="_Choose_item_outer_"><div class="_Choose_item_">只有一項</div></div>';
+          } else if (mode === 'disabled') {
+            box.innerHTML =
+              '<div class="_Choose_item_outer_"><div class="_Choose_item_">可選</div></div>' +
+              '<div class="_Choose_item_outer_"><div class="_Choose_item_ _Choose_item_disabled_">不可選</div></div>';
+          } else if (mode === 'user-input') {
+            window.__clicked = false;
+            box.innerHTML = '<div class="_Choose_item_outer_"><input id="user-input" value=""><button onclick="window.__clicked=true">確認</button></div>';
+          }
+        };
+      </script>`);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('port');
+    const run = async (mode: string, extraArgs: string[]) => {
+      const url = 'http://127.0.0.1:' + address.port + '/games/' + mode + '/';
+      const result = await promisify(execFile)(process.execPath,
+        ['dist/cli.js', 'playtest', '--url', url, ...extraArgs]).catch(e => {
+          expect(e.code).toBe(1);
+          return { stdout: String(e.stdout) };
+        });
+      return JSON.parse(result.stdout);
+    };
+
+    const silent = await run('silent', ['--expect', silentSpec]);
+    expect.soft(silent.ok, 'silent ok').toBe(true);
+    expect.soft(silent.pages[0]?.stage.bgm, 'silent bgm').toBe('');
+
+    const outOfRange = await run('out-of-range', ['--pages', '2', '--choices', '2']);
+    expect.soft(outOfRange.ok, 'outOfRange ok').toBe(false);
+    expect.soft(outOfRange.stop, 'outOfRange stop').toBe('choice_out_of_range');
+    expect.soft(outOfRange.choicesTaken, 'outOfRange taken').toEqual([]);
+
+    const disabled = await run('disabled', ['--pages', '2', '--choices', '2']);
+    expect.soft(disabled.ok, 'disabled ok').toBe(false);
+    expect.soft(disabled.stop, 'disabled stop').toBe('choice_disabled');
+    expect.soft(disabled.choicesTaken, 'disabled taken').toEqual([]);
+
+    const userInput = await run('user-input', ['--pages', '2', '--choices', '1']);
+    expect.soft(userInput.ok, 'userInput ok').toBe(false);
+    expect.soft(userInput.stop, 'userInput stop').toBe('choice');
+    expect.soft(userInput.choicesTaken, 'userInput taken').toEqual([]);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 45000);
+
+it.runIf(process.env.WEBGAL_TEST_CHROME === '1')('handles consecutive choose commands and ignores bgm -enter= for visual stability deadline', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'webgal-consec-choices-'));
+  const expectPath = join(dir, 'expect.json');
+  await writeFile(expectPath, JSON.stringify([{ text: '抵達終點', bgm: 'track.mp3' }]));
+  const server = createServer((req, res) => {
+    const reqPath = (req.url ?? '/').split('?')[0];
+    if (reqPath === '/game/scene/start.txt') {
+      return res.end('choose:Go:step2.txt;\n');
+    }
+    if (reqPath === '/game/scene/step2.txt') {
+      return res.end('choose:Finish:end.txt;\n');
+    }
+    if (reqPath === '/game/scene/end.txt') {
+      return res.end('bgm:track.mp3 -enter=6000 -next;\n林:抵達終點;\n');
+    }
+    if (reqPath === '/game/bgm/track.mp3') {
+      return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(SILENT_MP3);
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`
+      <style>
+        body { margin: 0; background: white; }
+        ._Choose_item_outer_ { display: inline-block; margin: 12px; }
+        ._Choose_item_ { padding: 12px 24px; background: #333; color: #fff; cursor: pointer; }
+      </style>
+      <audio id="currentBgm" src=""></audio>
+      <div id="FullScreenClick" style="position:fixed;inset:0"></div>
+      <div id="textBoxMain"><div><span class="_zhanwei_x" id="0"></span></div></div>
+      <div id="chooseContainer" style="position:fixed;top:120px;left:120px;z-index:10"></div>
+      <script>
+        fetch('game/scene/start.txt');
+        const box = document.getElementById('chooseContainer');
+        const glyph = document.querySelector('#textBoxMain span');
+        const bgm = document.getElementById('currentBgm');
+        function renderStep1() {
+          box.innerHTML = '<div class="_Choose_item_outer_"><div class="_Choose_deco_"></div><div class="_Choose_item_">Go</div></div>';
+          box.querySelector('._Choose_item_').onclick = () => {
+            fetch('game/scene/step2.txt').then(() => {
+              // Replace Choice 1 directly with Choice 2 without an empty intermediate frame.
+              box.innerHTML = '<div class="_Choose_item_outer_"><div class="_Choose_item_">Finish</div></div>';
+              box.querySelector('._Choose_item_').onclick = () => {
+                fetch('game/scene/end.txt').then(() => {
+                  // Match real WebGAL 4.6.7 unmountPerform("choose"), which leaves <div></div>.
+                  box.innerHTML = '<div></div>';
+                  bgm.setAttribute('src', '/game/bgm/track.mp3');
+                  glyph.textContent = '抵達終點';
+                });
+              };
+            });
+          };
+        }
+        renderStep1();
+      </script>`);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('port');
+    const url = 'http://127.0.0.1:' + address.port + '/';
+    const { stdout } = await promisify(execFile)(process.execPath,
+      ['dist/cli.js', 'playtest', '--url', url, '--expect', expectPath, '--choices', '1,1']);
+    const report = JSON.parse(stdout);
+    expect(report.ok).toBe(true);
+    expect(report.stop).toBe('limit');
+    expect(report.choicesTaken).toEqual([
+      { afterPage: 0, index: 1, text: 'Go', optionCount: 1 },
+      { afterPage: 0, index: 1, text: 'Finish', optionCount: 1 },
+    ]);
+    expect(report.pages[0].stage.bgm).toBe('track.mp3');
+    expect(report.pages[0].source).toMatchObject({
+      status: 'unique', evidence: 'traced-route', candidates: [{ path: 'end.txt', line: 2 }],
+    });
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 45000);
+
+it.runIf(process.env.WEBGAL_TEST_CHROME === '1')('tightens readChoices selector, parent disabled checks, hit-test, and readBgm error handling in Chrome', async () => {
+  const server = createServer((req, res) => {
+    const reqPath = (req.url ?? '/').split('?')[0];
+    if (reqPath === '/game/bgm/broken.mp3') {
+      return res.writeHead(404).end();
+    }
+    if (/(?:^|\/)game\/bgm\//.test(reqPath)) {
+      return res.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(SILENT_MP3);
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`
+      <style>
+        body { margin: 0; }
+        .Choose_item_outer { position: relative; display: inline-block; margin: 12px; }
+        .Choose_item { width: 120px; height: 40px; background: #333; color: #fff; }
+        .disabled-parent { pointer-events: none; opacity: 0.5; }
+        .overlay { position: absolute; inset: 0; background: rgba(255,0,0,0.5); z-index: 5; }
+      </style>
+      <audio id="currentBgm" src="/game/bgm/sub/theme%201.mp3"></audio>
+      <div id="chooseContainer">
+        <div class="Choose_item_outer">
+          <div class="deco" style="width:10px;height:10px">deco</div>
+          <div class="Choose_item">OK</div>
+        </div>
+        <div class="Choose_item_outer disabled-parent">
+          <div class="Choose_item">ParentDisabled</div>
+        </div>
+        <div class="Choose_item_outer">
+          <div class="Choose_item">Covered</div>
+          <div class="overlay"></div>
+        </div>
+      </div>`);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const browser = await chromium.launch({ channel: 'chrome', chromiumSandbox: true });
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('port');
+    const base = 'http://127.0.0.1:' + address.port;
+    const page = await browser.newPage();
+    await page.goto(base + '/', { waitUntil: 'domcontentloaded' });
+
+    const choices = await page.evaluate(readChoices);
+    expect(choices.kind).toBe('choose');
+    expect(choices.items).toHaveLength(3);
+    expect(choices.items[0]).toMatchObject({ text: 'OK', disabled: false });
+    expect(choices.items[0].point).not.toBeNull();
+    expect(choices.items[1]).toMatchObject({ text: 'ParentDisabled', disabled: true, point: null });
+    expect(choices.items[2]).toMatchObject({ text: 'Covered', disabled: false, point: null });
+
+    // Emotion-styled WebGAL 4.6.7 default template (choose.scss -> css-* hashed classes).
+    await page.evaluate(() => {
+      document.getElementById('chooseContainer')!.innerHTML =
+        '<div class="css-1vw1yyx">' +
+          '<div class="css-1a0qwn0"><div class="css-191qauy" style="width:120px;height:40px;cursor:pointer">Route A</div></div>' +
+          '<div class="css-1a0qwn0"><div class="css-locked" style="width:120px;height:40px;cursor:not-allowed">Route B</div></div>' +
+        '</div>';
+    });
+    const emotionChoices = await page.evaluate(readChoices);
+    expect(emotionChoices.kind).toBe('choose');
+    expect(emotionChoices.items).toHaveLength(2);
+    expect(emotionChoices.items[0]).toMatchObject({ text: 'Route A', disabled: false });
+    expect(emotionChoices.items[0].point).not.toBeNull();
+    expect(emotionChoices.items[1]).toMatchObject({ text: 'Route B', disabled: true });
+
+    expect(await page.evaluate(readBgm)).toBe('sub/theme 1.mp3');
+    await page.evaluate(origin => {
+      document.getElementById('currentBgm')!.setAttribute('src', origin + '/game/bgm/track.mp3');
+    }, base);
+    expect(await page.evaluate(readBgm)).toBe('track.mp3');
+    await page.evaluate(() => {
+      document.getElementById('currentBgm')!.setAttribute('src', '/games/demo/game/bgm/a.mp3');
+    });
+    expect(await page.evaluate(readBgm)).toBe('a.mp3');
+    await page.evaluate(() => {
+      document.getElementById('currentBgm')!.setAttribute('src', '');
+    });
+    expect(await page.evaluate(readBgm)).toBe('');
+
+    // Trigger a real MediaError on <audio id="currentBgm"> via 404 mp3 and load().
+    await page.evaluate(async () => {
+      const el = document.getElementById('currentBgm') as HTMLAudioElement;
+      el.setAttribute('src', '/game/bgm/broken.mp3');
+      await new Promise<void>(resolve => {
+        el.addEventListener('error', () => resolve(), { once: true });
+        el.load();
+      });
+    });
+    expect(await page.evaluate(readBgm)).toBeNull();
+  } finally {
+    await browser.close();
+    server.closeAllConnections();
+    server.close();
+  }
+}, 30000);

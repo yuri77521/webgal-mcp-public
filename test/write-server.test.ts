@@ -306,11 +306,13 @@ describe('P3 real stdio write server', () => {
         'asset_inspect',
         'asset_list',
         'asset_unused',
+        'branch_analyze',
         'game_config_read',
         'live2d_model_discover',
         'live2d_model_entries',
         'live2d_model_inspect',
         'preview_get_url',
+        'preview_sync',
         'project_inspect',
         'project_list',
         'project_scan',
@@ -324,7 +326,7 @@ describe('P3 real stdio write server', () => {
     }
 
     const writeTools = (await client.listTools()).tools.map((tool) => tool.name);
-    expect(writeTools).toHaveLength(25);
+    expect(writeTools).toHaveLength(27);
     expect(writeTools).toEqual(expect.arrayContaining([
       'asset_source_list',
       'asset_source_inspect',

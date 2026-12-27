@@ -6,7 +6,8 @@ import { listFiles, readText, resolveSafe, validateRelativePath } from './filesy
 import { analyzeScene, parseGameConfig, readAudioHeaderSafe } from './analysis.js';
 import { inspectAssets, type AssetInspectInput, type AssetInspectReport } from './asset-inspect.js';
 import { scanProject, type ProjectScanInput } from './project-scan.js';
-import { inspectTerre, previewUrl, type TerreInspection } from './terre.js';
+import { inspectTerre, previewUrl, syncTerrePreview, type PreviewSyncResult, type TerreInspection } from './terre.js';
+import { analyzeBranchGraph, type BranchAnalyzeInput, type BranchAnalyzeReport } from './branch-graph.js';
 import { AppError, publicError } from './errors.js';
 import { LIMITS, type AppConfig, type ProjectConfig } from './types.js';
 import { createLive2dSceneCheck } from './live2d/scene.js';
@@ -266,6 +267,14 @@ export class ReadService {
   scan(projectId: string, input: ProjectScanInput): ReturnType<typeof scanProject> {
     const project = getProject(this.config, projectId);
     return scanProject(project, input, path => exists(project.root, path));
+  }
+  branchAnalyze(projectId: string, input: BranchAnalyzeInput = {}): Promise<BranchAnalyzeReport> {
+    const project = getProject(this.config, projectId);
+    return analyzeBranchGraph(project, input);
+  }
+  previewSync(projectId: string, scene: string, line: number): Promise<PreviewSyncResult> {
+    const project = getProject(this.config, projectId);
+    return syncTerrePreview(project, scene, line);
   }
   async scenes(projectId: string, input: PageInput) {
     const project = getProject(this.config, projectId);

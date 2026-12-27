@@ -3,9 +3,11 @@ import { PNG } from 'pngjs';
 import {
   checkStage, darkFraction, readFigures, sameFigures, samePixels, samePixelsMasked, stagePixels, type Figure,
 } from '../src/playtest/stage.js';
-import { expectations } from '../src/playtest/checks.js';
+import { expectations, parseChoices, MAX_CHOICES } from '../src/playtest/checks.js';
 import { PlaybackSources } from '../src/playtest/source.js';
 import { comparePages, expectationId, priorPages } from '../src/playtest/recheck.js';
+import { readBgm } from '../src/playtest/browser.js';
+import { playbackLines } from '../src/analysis.js';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
@@ -344,4 +346,215 @@ it('keeps prior figure failures unverified when a Live2D figure is not rendered'
   expect(result.resolved).toEqual([]);
   expect(result.unverified.map(f => f.code)).toEqual(['KIND_MISMATCH', 'ASSET_MISMATCH', 'POSITION_MISMATCH']);
   expect(result.added).toContainEqual({ page: 1, code: 'LIVE2D_NOT_RENDERED', ids: ['lin'] });
+});
+
+it('validates parseChoices strictly', () => {
+  expect(parseChoices(undefined)).toEqual([]);
+  expect(parseChoices('1')).toEqual([1]);
+  expect(parseChoices('1,2,100')).toEqual([1, 2, 100]);
+  expect(parseChoices(Array(MAX_CHOICES).fill('1').join(','))).toHaveLength(MAX_CHOICES);
+  for (const bad of ['', '0', '1,0', '01', '1,,2', '1, 2', '101', '-1', 'abc',
+    Array(MAX_CHOICES + 1).fill('1').join(',')]) {
+    expect(() => parseChoices(bad), bad).toThrow();
+  }
+});
+
+it('traces changeScene, callScene/return, jumpLabel, choose without folding bgm -enter= into visual transitionMs', () => {
+  const sources = new PlaybackSources();
+  sources.add('start.txt', Buffer.from(
+    '林:開場;\nsetVar:flag=1;\ncallScene:helper.txt;\n林:回來;\njumpLabel:After;\n林:跳過;\nlabel:After;\nchoose:路線甲:routeA.txt|路線乙:routeB.txt;\n',
+  ));
+  sources.add('helper.txt', Buffer.from('bgm:theme.mp3 -enter=6000 -next;\n林:子場景;\nreturn;\n'));
+  sources.add('routeA.txt', Buffer.from('林:甲線;\n'));
+  sources.add('routeB.txt', Buffer.from('changeBg:night.png -next;\n林:乙線;\n'));
+
+  expect(sources.locate('開場', [])).toMatchObject({ status: 'unique', evidence: 'linear-prefix' });
+  expect(sources.locate('子場景', ['開場'])).toMatchObject({
+    status: 'unique', evidence: 'traced-route', candidates: [{ path: 'helper.txt', line: 2 }],
+  });
+  expect(sources.transitionFor('子場景', ['開場'])).toBe(0);
+  expect(sources.locate('回來', ['開場', '子場景'])).toMatchObject({
+    status: 'unique', evidence: 'traced-route', candidates: [{ path: 'start.txt', line: 4 }],
+  });
+  expect(sources.locate('跳過', ['開場', '子場景', '回來']).status).toBe('unverified');
+
+  const choices = [{ afterPage: 3, index: 2, text: '路線乙', optionCount: 2 }];
+  expect(sources.locate('乙線', ['開場', '子場景', '回來'], choices)).toMatchObject({
+    status: 'unique', evidence: 'traced-route', candidates: [{ path: 'routeB.txt', line: 2 }],
+  });
+  expect(sources.locate('乙線', ['開場', '子場景', '回來'], []).status).toBe('unverified');
+  // Mismatched choice text or optionCount fails verification.
+  expect(sources.locate('乙線', ['開場', '子場景', '回來'], [{ afterPage: 3, index: 2, text: '錯字', optionCount: 2 }]).status).toBe('unverified');
+  expect(sources.locate('乙線', ['開場', '子場景', '回來'], [{ afterPage: 3, index: 2, text: '路線乙', optionCount: 3 }]).status).toBe('unverified');
+
+  // Intra-scene label target in choose.
+  const labelChoice = new PlaybackSources();
+  labelChoice.add('start.txt', Buffer.from('林:頭;\nchoose:去甲:L1|去乙:L2;\nlabel:L1;\n林:一;\nend;\nlabel:L2;\n林:二;\n'));
+  expect(labelChoice.locate('二', ['頭'], [{ afterPage: 1, index: 2, text: '去乙', optionCount: 2 }])).toMatchObject({
+    status: 'unique', evidence: 'traced-route', candidates: [{ path: 'start.txt', line: 7 }],
+  });
+});
+
+it('bails out conservatively on conditional choose, -when=, callScene args, duplicate labels, and ambiguous text', () => {
+  const condChoose = new PlaybackSources();
+  condChoose.add('start.txt', Buffer.from('choose:(flag)->甲:a.txt|乙:b.txt;\n'));
+  condChoose.add('a.txt', Buffer.from('林:甲句;\n'));
+  expect(condChoose.locate('甲句', [], [{ afterPage: 0, index: 1, text: '甲', optionCount: 2 }]).status).toBe('unverified');
+
+  const whenChoose = new PlaybackSources();
+  whenChoose.add('start.txt', Buffer.from('choose:甲:a.txt -when=flag;\n'));
+  whenChoose.add('a.txt', Buffer.from('林:甲句;\n'));
+  expect(whenChoose.locate('甲句', [], [{ afterPage: 0, index: 1, text: '甲', optionCount: 1 }]).status).toBe('unverified');
+
+  const callArgs = new PlaybackSources();
+  callArgs.add('start.txt', Buffer.from('callScene:sub.txt -writeReturnTo=ret;\n'));
+  callArgs.add('sub.txt', Buffer.from('林:子句;\n'));
+  expect(callArgs.locate('子句', []).status).toBe('unverified');
+
+  const dupLabel = new PlaybackSources();
+  dupLabel.add('start.txt', Buffer.from('jumpLabel:L;\nlabel:L;\n林:句;\nlabel:L;\n'));
+  expect(dupLabel.locate('句', []).status).toBe('unverified');
+
+  const ambig = new PlaybackSources();
+  ambig.add('start.txt', Buffer.from('changeScene:b.txt;\n林:重複;\n'));
+  ambig.add('b.txt', Buffer.from('林:重複;\n'));
+  expect(ambig.locate('重複', []).status).toBe('ambiguous');
+});
+
+it('allows tester-draft on traced-route sources', () => {
+  const text = 'changeBg:old.png -next;\n林:乙線;';
+  const raw = Buffer.from(text);
+  const revision = createHash('sha256').update(raw).digest('hex');
+  const sources = new PlaybackSources();
+  sources.add('start.txt', Buffer.from('choose:甲:a.txt|乙:routeB.txt;\n'));
+  sources.add('a.txt', Buffer.from('林:甲線;\n'));
+  sources.add('routeB.txt', raw);
+  const source = sources.locate('乙線', [], [{ afterPage: 0, index: 2, text: '乙', optionCount: 2 }]);
+  expect(source).toMatchObject({ status: 'unique', evidence: 'traced-route', candidates: [{ path: 'routeB.txt', revision }] });
+  const scene = { text, encoding: 'utf-8', bytes: raw.length, source: 'disk', path: 'routeB.txt', revision };
+  const draft = spawnSync(process.execPath, ['skills/webgal-editor/scripts/local-edit.mjs'], {
+    input: JSON.stringify({
+      mode: 'tester-draft', scene, source, projectId: 'test', cueLine: 1,
+      before: 'changeBg:old.png -next;', after: 'changeBg:new.png -next;',
+    }),
+    encoding: 'utf8',
+  });
+  expect(draft.status, draft.stderr).toBe(0);
+  expect(JSON.parse(draft.stdout).operation).toMatchObject({ path: 'routeB.txt', expectedRevision: revision });
+});
+
+it('keeps expectationId unchanged without choices, separates routes, and checks BGM assertions', () => {
+  const bgmSpec = expectations.parse([{ text: '雨。', bgm: 'rain.mp3' }]);
+  const silentSpec = expectations.parse([{ text: '雨。', bgm: '' }]);
+  expect(expectationId(bgmSpec)).toBe(createHash('sha256').update(JSON.stringify(bgmSpec)).digest('hex'));
+  expect(expectationId(bgmSpec, [])).toBe(expectationId(bgmSpec));
+  expect(expectationId(bgmSpec, [2])).not.toBe(expectationId(bgmSpec));
+  expect(expectationId(bgmSpec, [2])).not.toBe(expectationId(bgmSpec, [1]));
+  expect(() => priorPages({ pages: [], expectationId: expectationId(bgmSpec, [1]) }, bgmSpec, [2])).toThrow();
+
+  expect(checkStage([], null, 0, bgmSpec[0], { bgm: 'rain.mp3' })).toMatchObject({ bgm: 'rain.mp3', failures: [], review: [] });
+  expect(checkStage([], null, 0, bgmSpec[0], { bgm: 'sunny.mp3' }).failures).toEqual([{ code: 'BGM_MISMATCH', ids: [] }]);
+  expect(checkStage([], null, 0, bgmSpec[0], { bgm: null }).failures).toEqual([{ code: 'BGM_UNVERIFIED', ids: [] }]);
+  expect(checkStage([], null, 0, silentSpec[0], { bgm: '' })).toMatchObject({ bgm: '', failures: [], review: [] });
+  expect(checkStage([], null, 0, silentSpec[0], { bgm: 'rain.mp3' }).failures).toEqual([{ code: 'BGM_MISMATCH', ids: [] }]);
+  // No noisy BGM_CHANGE review item when BGM is unasserted.
+  expect(checkStage([], null, 0, { text: '雨。' }, { bgm: 'rain.mp3' })).toMatchObject({ bgm: 'rain.mp3', failures: [], review: [] });
+
+  const makePage = (evidence: string, bgm: string | null) => {
+    const stage = checkStage([], null, 0, bgmSpec[0], { bgm });
+    return {
+      page: 1, text: '雨。', speaker: '林',
+      source: { status: 'unique', evidence, candidates: [{ path: 'routeB.txt', line: 2 }] },
+      issues: stage.failures.map(f => f.code),
+      stage,
+    };
+  };
+  const before = priorPages({ pages: [makePage('traced-route', 'other.mp3')], expectationId: expectationId(bgmSpec, [2]) }, bgmSpec, [2]);
+  expect(comparePages(before, [makePage('traced-route', 'rain.mp3')]).resolved).toHaveLength(1);
+  expect(comparePages(before, [makePage('traced-route', null)]).unverified).toHaveLength(1);
+  expect(comparePages(before, [makePage('linear-prefix', 'rain.mp3')]).unverified).toHaveLength(1);
+});
+
+it('resets transitionMs across control flow commands', () => {
+  const check = (start: string, extra: Record<string, string> = {}, choices: { afterPage: number; index: number; text: string; optionCount: number }[] = []) => {
+    const sources = new PlaybackSources();
+    sources.add('start.txt', Buffer.from(start));
+    for (const [k, v] of Object.entries(extra)) sources.add(k, Buffer.from(v));
+    const trace = sources.trace(choices);
+    expect(trace.steps.length).toBeGreaterThan(0);
+    return trace.steps[0].transitionMs;
+  };
+  expect(check('changeBg:a.png -duration=4000 -next;\nchangeScene:b.txt;\n', { 'b.txt': '林:目標;\n' })).toBe(0);
+  expect(check('changeBg:a.png -duration=4000 -next;\ncallScene:b.txt;\n', { 'b.txt': '林:目標;\n' })).toBe(0);
+  expect(check('callScene:b.txt;\n林:返回;\n', { 'b.txt': 'changeBg:a.png -duration=4000 -next;\nreturn;\n' })).toBe(0);
+  expect(check('changeBg:a.png -duration=4000 -next;\njumpLabel:L;\nlabel:L;\n林:目標;\n')).toBe(0);
+  expect(check('changeBg:a.png -duration=4000 -next;\nchoose:走:b.txt;\n', { 'b.txt': '林:目標;\n' }, [{ afterPage: 0, index: 1, text: '走', optionCount: 1 }])).toBe(0);
+  expect(check('changeBg:a.png -duration=4000 -next;\nlabel:L;\n林:目標;\n')).toBe(0);
+});
+
+it('clears callStack on changeScene and scene-target choose', () => {
+  const viaChangeScene = new PlaybackSources();
+  viaChangeScene.add('start.txt', Buffer.from('callScene:sub.txt;\n林:不應返回;\n'));
+  viaChangeScene.add('sub.txt', Buffer.from('changeScene:other.txt;\n'));
+  viaChangeScene.add('other.txt', Buffer.from('林:他處;\nreturn;\n'));
+  const t1 = viaChangeScene.trace();
+  expect(t1.safe).toBe(false);
+  expect(t1.steps.map(s => s.text)).toEqual(['他處']);
+  expect(viaChangeScene.locate('不應返回', ['他處']).status).toBe('unverified');
+
+  const viaChoose = new PlaybackSources();
+  viaChoose.add('start.txt', Buffer.from('callScene:sub.txt;\n林:不應返回;\n'));
+  viaChoose.add('sub.txt', Buffer.from('choose:跳走:other.txt;\n'));
+  viaChoose.add('other.txt', Buffer.from('林:選後;\nreturn;\n'));
+  const t2 = viaChoose.trace([{ afterPage: 0, index: 1, text: '跳走', optionCount: 1 }]);
+  expect(t2.safe).toBe(false);
+  expect(t2.steps.map(s => s.text)).toEqual(['選後']);
+  expect(viaChoose.locate('不應返回', ['選後'], [{ afterPage: 0, index: 1, text: '跳走', optionCount: 1 }]).status).toBe('unverified');
+});
+
+it('marks say -notend as dynamic and handles escaped backslashes before {var}', () => {
+  const notend = new PlaybackSources();
+  notend.add('start.txt', Buffer.from('林:你好 -notend;\n'));
+  expect(notend.locate('你好', []).status).toBe('unverified');
+  expect(playbackLines('林:你好 -notend;', 'start.txt')[0].dynamic).toBe(true);
+
+  expect(playbackLines('林:{var};', 'start.txt')[0].dynamic).toBe(true);
+  expect(playbackLines('林:\\{var};', 'start.txt')[0].dynamic).toBe(false);
+  expect(playbackLines('林:\\\\{var};', 'start.txt')[0].dynamic).toBe(true);
+  expect(playbackLines('林:\\\\\\{var};', 'start.txt')[0].dynamic).toBe(false);
+});
+
+it('normalizes same-origin BGM URLs and rejects cross-origin or broken audio', () => {
+  class MockAudio {
+    constructor(public raw: string | null, public error: object | null = null) {}
+    getAttribute(name: string) { return name === 'src' ? this.raw : null; }
+  }
+  const g = globalThis as { document?: unknown; HTMLAudioElement?: unknown; location?: unknown };
+  const prevDoc = g.document;
+  const prevAudio = g.HTMLAudioElement;
+  const prevLoc = g.location;
+  g.HTMLAudioElement = MockAudio;
+  g.location = { href: 'http://127.0.0.1:3001/games/demo/', origin: 'http://127.0.0.1:3001' };
+  const evalBgm = (raw: string | null, error: object | null = null) => {
+    const el = new MockAudio(raw, error);
+    g.document = { getElementById: (id: string) => id === 'currentBgm' ? el : null };
+    return readBgm();
+  };
+  try {
+    expect(evalBgm('http://127.0.0.1:3001/game/bgm/track.mp3')).toBe('track.mp3');
+    expect(evalBgm('/game/bgm/sub/theme%201.mp3')).toBe('sub/theme 1.mp3');
+    expect(evalBgm('/games/demo/game/bgm/a.mp3')).toBe('a.mp3');
+    expect(evalBgm('./game/bgm/a.mp3')).toBe('a.mp3');
+    expect(evalBgm('game/bgm/a.mp3')).toBe('a.mp3');
+    expect(evalBgm('')).toBe('');
+    expect(evalBgm('   ')).toBe('');
+    expect(evalBgm(null)).toBe('');
+    expect(evalBgm('https://evil.example/game/bgm/track.mp3')).toBeNull();
+    expect(evalBgm('http://127.0.0.1:3001/other/track.mp3')).toBeNull();
+    expect(evalBgm('/game/bgm/track.mp3', { code: 4 })).toBeNull();
+  } finally {
+    if (prevDoc === undefined) delete g.document; else g.document = prevDoc;
+    if (prevAudio === undefined) delete g.HTMLAudioElement; else g.HTMLAudioElement = prevAudio;
+    if (prevLoc === undefined) delete g.location; else g.location = prevLoc;
+  }
 });

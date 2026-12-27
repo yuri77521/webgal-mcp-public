@@ -30,6 +30,7 @@ export interface PixelStability {
 
 export interface CheckStageOptions {
   bgUnverified?: boolean;
+  bgm?: string | null;
 }
 
 const LIVE2D_MASK_PAD = 0.005;
@@ -235,9 +236,14 @@ export function checkStage(
   const black = dark >= 0.98;
   if (expected?.black !== undefined && expected.black !== black) failures.push({ code: 'BLACK_MISMATCH', ids: [] });
   if (black && expected?.black === undefined) review.push({ code: 'NEAR_BLACK', ids: [] });
+  const bgm = options?.bgm ?? null;
+  if (expected?.bgm !== undefined) {
+    if (bgm === null) failures.push({ code: 'BGM_UNVERIFIED', ids: [] });
+    else if (bgm !== expected.bgm) failures.push({ code: 'BGM_MISMATCH', ids: [] });
+  }
   if (!figures) {
     if (expected?.figures?.length) failures.push({ code: 'FIGURES_UNVERIFIED', ids: [] });
-    return { figures, dark, review, failures };
+    return { figures, dark, bgm, review, failures };
   }
   const unloadedIds = new Set<string>();
   for (const f of figures) {
@@ -286,5 +292,5 @@ export function checkStage(
     const live2dIds = figures.filter(f => f.kind === 'live2d' && f.loaded !== false).map(f => f.id);
     if (live2dIds.length) review.push({ code: 'LIVE2D_BG_UNVERIFIED', ids: live2dIds });
   }
-  return { figures, dark, review, failures };
+  return { figures, dark, bgm, review, failures };
 }
