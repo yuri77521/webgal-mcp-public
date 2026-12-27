@@ -6,10 +6,11 @@
 
 平时做视觉小说，你可能需要一边开着 WebGAL Terre 写剧本，一边把文字复制给 AI 润色，改完再手动贴回去。装上 `webgal-mcp` 后，AI 就能在你的电脑上直接“看到”你的游戏工程：
 
-- 帮你读出已经写好的剧情对白
-- 自动排查场景里有没有漏放背景图、立绘或音乐
-- 把一整篇文章整理成视觉小说剧本，先给你看草案再决定要不要用
+- 帮你读出已经写好的剧情对白，量测立绘尺寸与语音时长，并找出未被引用的冗余素材
+- 自动排查场景里的漏图、坏音档、错拼参数，以及分支断链、死胡同、死循环和未定义变量
+- 把一整篇文章整理成视觉小说剧本（支持隔离首版与 Live2D 导入），先给你看草案再决定要不要用
 - 帮你给杂乱的图片、立绘和背景音乐建目录，按气氛搜索素材
+- 支持同步跳转本机 Terre 实时预览，并用本机 Chrome 自动跑通多分支与 BGM 实机验收
 
 整个过程只需要三个角色配合，分工很简单：
 
@@ -55,7 +56,7 @@
 4. 用简单的话问我这几个问题（我回答完你再继续写配置）：
    - 我的 WebGAL 测试工程文件夹在哪里？（包含 game 文件夹的那个目录）
    - 我现在有没有打开 WebGAL Terre？（如果有，帮我确认 Terre 的本机端口和工程文件夹名；如果只想先看看磁盘文件，也可以先跳过 Terre）
-   - 我想不想顺便安装额外的小助手？（创作助手 webgal-creator、改稿助手 webgal-editor、素材管理员 webgal-librarian，以及可选的演出参考 webgal-staging / Live2D 助手 webgal-live2d）
+   - 我想不想顺便安装额外的小助手？（创作助手 webgal-creator、改稿助手 webgal-editor、素材管理员 webgal-librarian、自动试玩验收助手 webgal-tester，以及可选的演出参考 webgal-staging / Live2D 助手 webgal-live2d）
 5. 替我生成配置文件 webgal-mcp.local.json，并把 webgal-mcp 登记到我现在用的 AI 工具里。
    - 安全要求：第一次安装请先配置成「只读模式」（不要加 --state-root），等测试成功后再说。
    - 如果我选择了小助手，也请帮我把对应的 skills 文件夹完整复制到正确位置。
@@ -76,7 +77,7 @@ AI 会自己检查环境、下载工具，并向你询问测试工程的文件�
 
 如果 `webgal_status` 报告工程可读，且 `scene_read` 返回刚才在 Terre 保存的对白，就说明 **MCP 连接成功**。
 
-> 默认的**只读模式**下，`webgal-mcp` 只提供读取和检查工具。AI 客户端的终端、文件编辑器等其他工具各有自己的权限。
+> 默认的**只读模式**下，`webgal-mcp` 不提供任何写入磁盘文件的工具（`preview_sync` 仅用于同步本机 Terre 预览画面，不改文件）。AI 客户端的终端、文件编辑器等其他工具各有自己的权限。
 
 ### 以后想让 AI 真正帮你改文件？（开启写入模式）
 
@@ -100,7 +101,9 @@ npm run build
 
 建好本机配置后，运行 `node dist/cli.js doctor --config ./webgal-mcp.local.json`。即使 MCP 无法启动，也能检查目录和 Terre 连接。缺失工程会使连接降为只读，修复后请重启。
 
-用本机 Chrome 自动翻页、核对对白及姓名并保存截图，见 [WebGAL Tester](docs/tool-reference.md#本机播放验收)。
+用本机 Chrome 自动翻页、按指定选项（`--choices`）走多分支路线，核对对白、姓名、立绘演出与 BGM 并保存截图，见 [WebGAL Tester](docs/tool-reference.md#本机播放验收)。
+
+常用新能力速查（详见 [工具参考](docs/tool-reference.md)）：`branch_analyze`（分支/结局/变量流分析）、`asset_inspect`（图片尺寸/透明边距/音档时长）、`asset_unused` / `replace_asset` / `delete_asset`（孤儿素材清理与安全替换）、`preview_sync`（WebGAL 4.6.7 预览跳转）。
 
 详细的配置格式、各客户端接入方法、Live2D 导入说明和常见报错排查，请查阅对应文档：
 
@@ -122,17 +125,25 @@ npm run build
 
 想从零开始做新作品时，还可以让它使用独立的新工程模式，避免影响到你原来的老工程。详见 [Creator 隔离首版说明](docs/tool-reference.md#creator-隔离首版)。
 
-### 2. 给已有工程改稿、查漏图（编辑助手 Editor）
+### 2. 给已有工程改稿、查漏图、理素材（编辑助手 Editor）
 
 > 「帮我找一下车站场景里，小澪第二次说『没事』的地方，先拟个修改草案改成『再陪我一下』，其他对白都不要动。」
 
-> 「帮我检查一下整个工程，看看有没有哪个场景写错了背景图或音乐的名字、找不到文件。」
+> 「帮我检查一下整个工程，看看有没有漏图、空音档、未被引用的旧素材，再帮我量一下几张新立绘的尺寸和非透明高度比例。」
+
+改完保存后，还可以让 AI 通过 `preview_sync` 把本机 Terre 预览跳到对应场景和行号附近核对效果。
 
 ### 3. 给杂乱的素材库建目录、找配乐（素材管理员 Librarian）
 
 > 「请用 webgal-librarian 给我的素材文件夹建个目录索引，不要改动原来的文件夹结构。建好后帮我找一首适合『放学后在车站告别』的背景音乐。」
 
 只整理图片和音频时，也可以单独使用素材管理员，还能自定义头像等分类。详见 [单独安装 Librarian](docs/tool-reference.md#单独安装-librarian) 与 [分类配置说明](https://github.com/yuri77521/webgal-mcp-public/blob/main/skills/webgal-librarian/references/index-format.md)。
+
+### 4. 检查多分支剧情与自动实机试玩（分支分析 + 测试助手 Tester）
+
+> 「帮我用 branch_analyze 检查整个工程的分支剧情，看看有没有走不到的场景、死胡同、死循环或拼错的变量名。」
+
+> 「请用 webgal-tester 在本机 Chrome 里按选项 1,2 试玩一下当前预览，检查对白、姓名框、立绘演出和 BGM 有没有异常，并把截图和报告给我。」
 
 ### webgal-mcp 如何保护工程文件
 
