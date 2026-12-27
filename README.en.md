@@ -6,10 +6,11 @@
 
 When making a visual novel, you normally have to keep WebGAL Terre open to write your script, copy text over to an AI for polishing, and paste it back by hand. With `webgal-mcp` installed, your AI can directly "see" your game project right on your computer:
 
-- Read out the dialogue you have already written
-- Automatically check scenes for missing backgrounds, character sprites, or music
-- Turn a full story or article into a visual novel script, showing you a draft to review before applying anything
+- Read out written dialogue, measure sprite dimensions and audio durations, and find unused orphan assets
+- Automatically check scenes for missing files, broken audio, mistyped flags, broken branches, dead ends, infinite loops, and undefined variables
+- Turn a full story or article into a visual novel script (with isolated first-build and Live2D import), showing you a draft to review before applying anything
 - Build an index for messy folders of images, sprites, and BGM, and search for assets by mood
+- Sync your local Terre live preview to a saved scene/line and run automated local Chrome playthrough checks across branching routes and BGM
 
 Everything works through three simple roles:
 
@@ -55,7 +56,7 @@ Please complete these steps for me:
 4. Ask me these questions in plain language (wait for my answers before writing the config):
    - Where is my WebGAL test project folder? (The folder containing the game/ directory)
    - Do I currently have WebGAL Terre open? (If yes, help me confirm Terre's local port and project folder name; if I just want to read files on disk first, we can skip Terre for now)
-   - Would I like to install any optional assistants as well? (Creator: webgal-creator, Editor: webgal-editor, Librarian: webgal-librarian, plus optional staging guide webgal-staging / Live2D helper webgal-live2d)
+   - Would I like to install any optional assistants as well? (Creator: webgal-creator, Editor: webgal-editor, Librarian: webgal-librarian, Playback QA Tester: webgal-tester, plus optional staging guide webgal-staging / Live2D helper webgal-live2d)
 5. Create the webgal-mcp.local.json config file for me and register webgal-mcp in my AI tool.
    - Safety rule: Set it up in "read-only mode" first (do NOT add --state-root yet) until we verify the connection works.
    - If I chose any optional assistants, copy their complete skills folders to the right location too.
@@ -76,7 +77,7 @@ Use webgal-mcp's webgal_status to check my test project my-game. If the project 
 
 The **MCP connection is working** when `webgal_status` reports the project files are readable and `scene_read` returns the dialogue you saved in Terre.
 
-> In its default **read-only mode**, `webgal-mcp` provides only tools that read and inspect files. Other tools in your AI client, such as its terminal or file editor, have their own permissions.
+> In its default **read-only mode**, `webgal-mcp` provides no tools that write files to disk (`preview_sync` only syncs the local Terre preview view without editing files). Other tools in your AI client, such as its terminal or file editor, have their own permissions.
 
 ### Ready to let the AI actually edit files later? (Enable Write Mode)
 
@@ -100,7 +101,9 @@ npm run build
 
 After creating your local configuration, run `node dist/cli.js doctor --config ./webgal-mcp.local.json` to check directories and Terre even if MCP cannot start. A missing project directory puts the connection in read-only mode. Fix the configuration and reconnect.
 
-Check dialogue and speaker names in local Chrome and capture screenshots with [WebGAL Tester](docs/tool-reference.md#本机播放验收).
+Run automated playthrough checks in local Chrome—including explicit branching paths (`--choices`), dialogue, speaker names, staging, BGM, and screenshots—with [WebGAL Tester](docs/tool-reference.md#本机播放验收).
+
+Key capabilities at a glance (see [Tool Reference](docs/tool-reference.md)): `branch_analyze` (branching/endings/variable flow), `asset_inspect` (image dimensions, PNG alpha margins, audio duration), `asset_unused` / `replace_asset` / `delete_asset` (orphan cleanup & safe replacement), and `preview_sync` (WebGAL 4.6.7 live preview jump).
 
 For full configuration formats, client setup guides, Live2D import rules, and troubleshooting (documentation is in Simplified Chinese):
 
@@ -122,17 +125,25 @@ Depending on which optional assistants you installed, you can just talk to your 
 
 When starting a brand-new project from scratch, you can also use the isolated first-build mode so your existing projects stay untouched. See [Creator Isolated First Build](docs/tool-reference.md#creator-隔离首版).
 
-### 2. Revise dialogue and catch missing assets in an existing project (Editor)
+### 2. Revise dialogue, catch missing assets, and inspect media (Editor)
 
 > "Find the second time Mio says 'I'm fine' in the train station scene, and draft a change to 'Stay with me a little longer'—leave all other lines untouched."
 
-> "Please scan the whole project and tell me if any scene references a background image or music track that doesn't exist."
+> "Scan the whole project for missing files, empty audio, and unused old assets, then measure the dimensions and non-transparent height ratios of my new character sprites."
+
+After saving edits, you can also ask your AI to use `preview_sync` to jump your local Terre preview to that saved scene and line.
 
 ### 3. Organize a messy asset folder and search by mood (Librarian)
 
 > "Please use webgal-librarian to index my asset folder without moving or renaming any of my existing folders. After that, find me a BGM track that fits 'saying goodbye at the train station after school'."
 
 If you only want to organize images and audio, you can install Librarian on its own—and even define custom categories like avatars. See [Standalone Librarian Setup](docs/tool-reference.md#单独安装-librarian) and [Category Configuration](https://github.com/yuri77521/webgal-mcp-public/blob/main/skills/webgal-librarian/references/index-format.md).
+
+### 4. Check branching stories and run automated playthrough QA (Branch Analysis + Tester)
+
+> "Run branch_analyze across the whole project to check for unreachable scenes, dead ends, infinite loops, or misspelled variables."
+
+> "Use webgal-tester in local Chrome with choices 1,2 to play through the preview, check dialogue, speaker names, staging, and BGM, and show me the screenshots and report."
 
 ### How webgal-mcp protects project files
 
