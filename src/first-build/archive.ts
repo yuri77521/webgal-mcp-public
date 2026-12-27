@@ -44,6 +44,7 @@ const terreCheckSchema = z.union([
         openApi: terreStateSchema,
         readGameAssets: terreStateSchema,
         preview: terreStateSchema,
+        previewSync: terreStateSchema.optional(),
       }).strict(),
       mappingVerified: z.boolean(),
       mappingStatus: z.enum(['not_configured', 'unverified', 'mismatch', 'verified']),

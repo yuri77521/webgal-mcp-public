@@ -7,6 +7,7 @@ import { ReadService, ASSET_DIRS } from './service.js';
 import { ASSET_INSPECT_LIMITS } from './asset-inspect.js';
 import { ASSET_MEDIA_KINDS } from './references.js';
 import { PROJECT_SCAN_LIMITS } from './project-scan.js';
+import { BRANCH_ANALYZE_LIMITS } from './branch-graph.js';
 import { LIMITS, type AppConfig } from './types.js';
 import { registerWriteTools, type WriteToolOptions } from './write-tools.js';
 import { registerFirstBuildTools } from './first-build/tools.js';
@@ -21,10 +22,10 @@ const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint
 export function serverInstructions(writeToolsEnabled: boolean, firstBuildEnabled = false): string {
   if (!writeToolsEnabled) {
     return [
-      'webgal-mcp 当前为只读模式（仅开放只读工具）。',
+      'webgal-mcp 当前为只读模式（不开放文件写入工具；preview_sync 仅同步本机 Terre 预览画面，不修改磁盘文件）。',
       '- 排查连接、工程文件或 Terre 映射时先调用 webgal_status；不要臆测未读取的场景、配置或素材内容。',
       '- 读取结果为磁盘上已保存内容，不代表 WebGAL Terre 中未保存的编辑器缓冲。',
-      '- scene_validate、project_scan、live2d_model_discover、live2d_model_inspect、live2d_model_entries 仅为静态检查，不运行游戏、不访问外部 URL，动态引用需由用户在 Terre 预览确认。',
+      '- scene_validate、project_scan、branch_analyze、live2d_model_discover、live2d_model_inspect、live2d_model_entries 仅为静态检查，不运行游戏、不访问外部 URL，动态引用需由用户在 Terre 预览确认。',
       '- 如需受控写入，须在 MCP 启动参数中配置位于所有工程和素材目录之外的 --state-root 并重启连接。',
     ].join('\n');
   }
@@ -102,6 +103,20 @@ export function createServer(config: AppConfig, options: WriteToolOptions & { is
     }).strict(),
     annotations,
   }, args => result(() => service.scan(args.projectId, args)));
+  server.registerTool('branch_analyze', {
+    description: 'Analyze scene branching, reachability, explicit endings, dead ends, unconditional infinite loops, missing scene/label targets, and variable read/write flow across saved scenes. Read-only and bounded; check complete before assuming full coverage.',
+    inputSchema: z.object({
+      projectId,
+      entryScene: relativePath.optional().describe('Entry scene relative to game/scene (default: start.txt).'),
+      limit: z.number().int().min(1).max(BRANCH_ANALYZE_LIMITS.scenes).optional(),
+      includeGraph: z.boolean().optional().describe('Include compact scene-to-scene edge list (default: false).'),
+    }).strict(),
+    annotations,
+  }, args => result(() => service.branchAnalyze(args.projectId, {
+    entryScene: args.entryScene,
+    limit: args.limit,
+    includeGraph: args.includeGraph,
+  })));
   server.registerTool('scene_list', { description: 'List .txt scenes recursively, with paths relative to game/scene and bounded pagination.', inputSchema: z.object({ projectId, ...paging }).strict(), annotations }, args => result(() => service.scenes(args.projectId, args)));
   server.registerTool('scene_read', { description: 'Read a UTF-8 scene from disk with raw-byte SHA-256 revision and newline metadata. It may differ from unsaved Terre content.', inputSchema: z.object({ projectId, path: relativePath }).strict(), annotations }, args => result(() => service.scene(args.projectId, args.path)));
   server.registerTool('scene_validate', { description: 'Analyze scene syntax, option flags, audio headers, and static references without executing scripts or fetching resources. Dynamic references remain unresolved.', inputSchema: z.object({ projectId, path: relativePath, candidateText: z.string().max(LIMITS.textBytes).optional(), includeInfo: z.boolean().optional() }).strict(), annotations }, args => result(() => service.validate(args.projectId, args.path, args.candidateText, args.includeInfo)));
@@ -179,6 +194,17 @@ export function createServer(config: AppConfig, options: WriteToolOptions & { is
   }, args => result(() => listLive2dModelEntries(config, args.location, args)));
   server.registerTool('game_config_read', { description: 'Read game/config.txt as original text with a revision and parsed configuration summary.', inputSchema: z.object({ projectId }).strict(), annotations }, args => result(() => service.gameConfig(args.projectId)));
   server.registerTool('preview_get_url', { description: 'Return the configured official Terre preview URL. Does not open a browser, execute preview commands or prove the game runs.', inputSchema: z.object({ projectId }).strict(), annotations }, args => result(() => service.preview(args.projectId)));
+  if (issues.length === 0) {
+    server.registerTool('preview_sync', {
+      description: 'Dispatch a best-effort WebGAL 4.6.7 preview.command.sync-scene jump to a verified local loopback Terre backend for a saved scene and 1-based line. Never modifies files on disk; changes live preview playback state only and cannot confirm tab delivery or gameId isolation.',
+      inputSchema: z.object({
+        projectId,
+        scene: relativePath.describe('Saved scene path relative to game/scene, ending with .txt.'),
+        line: z.number().int().min(1).max(1_000_000).describe('1-based line number in the saved scene.'),
+      }).strict(),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    }, args => result(() => service.previewSync(args.projectId, args.scene, args.line)));
+  }
   if (writeToolsEnabled) registerWriteTools(server, config, options, result);
   if (firstBuildEnabled) registerFirstBuildTools(server, config, options, result);
   return server;

@@ -1,11 +1,22 @@
+import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http';
 import { isAbsolute, resolve } from 'node:path';
 import { AppError } from './errors.js';
+import { readText, validateRelativePath } from './filesystem.js';
 import { LIMITS, type ProjectConfig } from './types.js';
 
 const API_TEST_SIGNATURE = 'WebGAL Terre Application API Test OK';
 const OPENAPI_TITLE = 'WebGAL Terre API';
+const PREVIEW_SYNC_PROTOCOL = 'webgal-editor-preview-sync.v1';
+const PREVIEW_SYNC_PATH = '/api/webgalsync';
+const PREVIEW_SYNC_TYPE = 'preview.command.sync-scene';
+const MAX_WS_MESSAGE_BYTES = 64 * 1024;
+const PREVIEW_SYNC_WARNINGS = Object.freeze([
+  'Terre ACK only confirms the backend accepted the command; it does not prove a preview tab is open or finished jumping.',
+  'Without gameId scoping, Terre forwards to the active editor preview or broadcasts to all connected non-dedicated preview tabs.',
+  'Preview sync reads saved scene files on disk and does not include unsaved Terre editor buffers.',
+]);
 const LOOPBACK_ROOT_URL =
   /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?\/?$/i;
 
@@ -19,6 +30,22 @@ export interface TerreCapabilities {
   openApi: TerreCapabilityState;
   readGameAssets: TerreCapabilityState;
   preview: TerreCapabilityState;
+  previewSync: TerreCapabilityState;
+}
+
+export interface PreviewSyncResult {
+  projectId: string;
+  scene: string;
+  line: number;
+  sentenceId: number;
+  revision: string;
+  dispatched: true;
+  deliveryConfirmed: false;
+  previewTabVerified: false;
+  targetScope: 'terre-active-or-all-broadcast';
+  source: 'disk';
+  protocol: 'webgal-editor-preview-sync.v1';
+  warnings: string[];
 }
 
 export interface TerreInspection {
@@ -129,6 +156,7 @@ export async function inspectTerre(project: ProjectConfig, probe = probeApi): Pr
   let mappingStatus: TerreMappingStatus = hasMapping ? 'unverified' : 'not_configured';
 
   if (!project.terreUrl?.trim()) {
+    capabilities.previewSync = 'unavailable';
     return inspectionResult('not_configured', capabilities, mappingStatus);
   }
 
@@ -137,6 +165,9 @@ export async function inspectTerre(project: ProjectConfig, probe = probeApi): Pr
   const health = await probe(baseUrl);
   if (health.failed) {
     capabilities.apiTest = 'unavailable';
+    if (!health.responded) {
+      capabilities.previewSync = 'unavailable';
+    }
     return inspectionResult(health.responded ? 'responded' : 'no_response', capabilities,
       mappingStatus, health.responded ? 'incompatible' : 'unknown');
   }
@@ -191,6 +222,329 @@ export function previewUrl(project: ProjectConfig): string {
   return `${baseUrl}/games/${encodeURIComponent(project.terreGameDir)}/`;
 }
 
+export async function syncTerrePreview(
+  project: ProjectConfig,
+  scene: string,
+  line: number,
+): Promise<PreviewSyncResult> {
+  if (!project.terreUrl?.trim() || !project.terreGameDir?.trim()) {
+    throw new AppError(
+      'CONFIG_REQUIRED',
+      'Terre URL and game directory mapping are required.',
+    );
+  }
+
+  const baseUrl = normalizeTerreUrl(project.terreUrl);
+  const validatedScene = validateRelativePath(scene);
+  if (!validatedScene || !validatedScene.toLowerCase().endsWith('.txt')) {
+    throw new AppError(
+      'INVALID_ARGUMENT',
+      'Scene paths must end with .txt and be relative to game/scene.',
+    );
+  }
+
+  const doc = await readText(project.root, `game/scene/${validatedScene}`);
+  const lineCount = countSceneLines(doc.text);
+  if (lineCount === 0) {
+    throw new AppError(
+      'INVALID_ARGUMENT',
+      'Scene file is empty and has no valid lines.',
+    );
+  }
+  if (typeof line !== 'number' || !Number.isSafeInteger(line) || line < 1 || line > lineCount) {
+    throw new AppError(
+      'INVALID_ARGUMENT',
+      `Line must be a safe integer between 1 and ${lineCount}.`,
+    );
+  }
+
+  const inspection = await inspectTerre(project);
+  if (!inspection.mappingVerified) {
+    throw new AppError(
+      'TERRE_MAPPING_UNVERIFIED',
+      `Terre mapping is not verified (${inspection.mappingStatus}).`,
+    );
+  }
+  if (
+    inspection.compatibility === 'incompatible' ||
+    inspection.capabilities.apiTest !== 'available' ||
+    inspection.capabilities.openApi !== 'available' ||
+    inspection.capabilities.readGameAssets !== 'available'
+  ) {
+    throw new AppError(
+      'TERRE_INCOMPATIBLE',
+      `Terre compatibility check failed (${inspection.compatibility}; apiTest=${inspection.capabilities.apiTest}, openApi=${inspection.capabilities.openApi}, readGameAssets=${inspection.capabilities.readGameAssets}).`,
+    );
+  }
+
+  const rootVariants = await resolveRootVariants(project.root);
+  const wsUrl = `${baseUrl.replace(/^http:/i, 'ws:')}${PREVIEW_SYNC_PATH}`;
+  await dispatchPreviewSync(wsUrl, validatedScene, line, rootVariants);
+
+  return {
+    projectId: project.id,
+    scene: validatedScene,
+    line,
+    sentenceId: line,
+    revision: doc.revision,
+    dispatched: true,
+    deliveryConfirmed: false,
+    previewTabVerified: false,
+    targetScope: 'terre-active-or-all-broadcast',
+    source: 'disk',
+    protocol: PREVIEW_SYNC_PROTOCOL,
+    warnings: [...PREVIEW_SYNC_WARNINGS],
+  };
+}
+
+function countSceneLines(text: string): number {
+  if (text.length === 0) return 0;
+  const lines = text.split(/\r\n|\n|\r/);
+  if (lines[lines.length - 1] === '') {
+    lines.pop();
+  }
+  return lines.length;
+}
+
+const PRE_OPEN_WS_ERROR_MESSAGE =
+  'WebSocket upgrade to Terre preview sync failed: connection dropped, endpoint unavailable, or preview sync V1 subprotocol not negotiated.';
+
+function dispatchPreviewSync(
+  wsUrl: string,
+  sceneName: string,
+  sentenceId: number,
+  rootVariants: string[],
+): Promise<void> {
+  const requestId = randomUUID();
+
+  return new Promise<void>((resolvePromise, rejectPromise) => {
+    let ws: WebSocket | undefined;
+    let opened = false;
+    let settled = false;
+
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      if (!ws) return;
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      try {
+        if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
+          ws.close();
+        }
+      } catch {
+        // Best-effort cleanup.
+      }
+    };
+
+    const resolveOnce = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolvePromise();
+    };
+
+    const rejectOnce = (error: AppError): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectPromise(error);
+    };
+
+    const timer = setTimeout(() => {
+      rejectOnce(
+        new AppError(
+          'PREVIEW_SYNC_FAILED',
+          'Timed out waiting for Terre preview sync acknowledgement.',
+        ),
+      );
+    }, LIMITS.timeoutMs);
+
+    try {
+      ws = new WebSocket(wsUrl, PREVIEW_SYNC_PROTOCOL);
+    } catch {
+      rejectOnce(
+        new AppError(
+          'PREVIEW_SYNC_FAILED',
+          'Failed to open WebSocket connection to Terre.',
+        ),
+      );
+      return;
+    }
+
+    ws.onopen = () => {
+      if (settled || !ws) return;
+      opened = true;
+      if (ws.protocol !== PREVIEW_SYNC_PROTOCOL) {
+        rejectOnce(
+          new AppError(
+            'PREVIEW_SYNC_UNSUPPORTED',
+            'Terre server did not negotiate the preview sync V1 subprotocol.',
+          ),
+        );
+        return;
+      }
+      try {
+        ws.send(
+          JSON.stringify({
+            kind: 'request',
+            type: PREVIEW_SYNC_TYPE,
+            requestId,
+            payload: {
+              sceneName,
+              sentenceId,
+            },
+          }),
+        );
+      } catch {
+        rejectOnce(
+          new AppError(
+            'PREVIEW_SYNC_FAILED',
+            'Failed to send preview sync command to Terre.',
+          ),
+        );
+      }
+    };
+
+    ws.onmessage = (event: MessageEvent) => {
+      if (settled) return;
+      const data: unknown = event.data;
+      if (typeof data !== 'string') {
+        const size =
+          data instanceof ArrayBuffer
+            ? data.byteLength
+            : ArrayBuffer.isView(data)
+              ? data.byteLength
+              : typeof Blob !== 'undefined' && data instanceof Blob
+                ? data.size
+                : 0;
+        if (size > MAX_WS_MESSAGE_BYTES) {
+          rejectOnce(
+            new AppError(
+              'PREVIEW_SYNC_FAILED',
+              'Received oversized WebSocket message from Terre.',
+            ),
+          );
+        }
+        return;
+      }
+      if (Buffer.byteLength(data, 'utf8') > MAX_WS_MESSAGE_BYTES) {
+        rejectOnce(
+          new AppError(
+            'PREVIEW_SYNC_FAILED',
+            'Received oversized WebSocket message from Terre.',
+          ),
+        );
+        return;
+      }
+
+      const message = parseJson(data);
+      if (!isRecord(message) || message.requestId !== requestId) {
+        return;
+      }
+
+      if (message.kind === 'response' && message.type === PREVIEW_SYNC_TYPE) {
+        resolveOnce();
+        return;
+      }
+
+      if (
+        message.kind === 'error' &&
+        (message.type === undefined || message.type === PREVIEW_SYNC_TYPE)
+      ) {
+        rejectOnce(
+          new AppError(
+            'PREVIEW_SYNC_FAILED',
+            sanitizeRemoteErrorMessage(message, rootVariants),
+          ),
+        );
+      }
+    };
+
+    ws.onerror = () => {
+      if (!opened) {
+        rejectOnce(
+          new AppError(
+            'PREVIEW_SYNC_UNSUPPORTED',
+            PRE_OPEN_WS_ERROR_MESSAGE,
+          ),
+        );
+        return;
+      }
+      rejectOnce(
+        new AppError(
+          'PREVIEW_SYNC_FAILED',
+          'WebSocket error occurred while waiting for Terre preview sync.',
+        ),
+      );
+    };
+
+    ws.onclose = () => {
+      if (!opened) {
+        rejectOnce(
+          new AppError(
+            'PREVIEW_SYNC_UNSUPPORTED',
+            PRE_OPEN_WS_ERROR_MESSAGE,
+          ),
+        );
+        return;
+      }
+      rejectOnce(
+        new AppError(
+          'PREVIEW_SYNC_FAILED',
+          'WebSocket connection closed before Terre acknowledged preview sync.',
+        ),
+      );
+    };
+  });
+}
+
+async function resolveRootVariants(projectRoot: string): Promise<string[]> {
+  const resolved = resolve(projectRoot);
+  const variants = new Set<string>([resolved.replaceAll('\\', '/').toLowerCase()]);
+  try {
+    const real = await realpath(resolved);
+    variants.add(real.replaceAll('\\', '/').toLowerCase());
+  } catch {
+    // Best-effort realpath lookup.
+  }
+  return [...variants];
+}
+
+function sanitizeRemoteErrorMessage(
+  value: Record<string, unknown>,
+  rootVariants: string[],
+): string {
+  const rawCandidate =
+    typeof value.message === 'string'
+      ? value.message
+      : isRecord(value.error) && typeof value.error.message === 'string'
+        ? value.error.message
+        : typeof value.error === 'string'
+          ? value.error
+          : '';
+  const cleaned = rawCandidate.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  if (!cleaned) {
+    return 'Terre rejected the preview sync command.';
+  }
+  const comparable = cleaned.replaceAll('\\', '/').toLowerCase();
+  if (
+    rootVariants.some((variant) => comparable.includes(variant)) ||
+    /[a-z]:[\\/]/i.test(cleaned) ||
+    /\\\\[^\\\s]+\\/.test(cleaned) ||
+    /(?:^|[\s"'`(=:])\/(?:[^\s/"'`)=]+\/)+[^\s"'`)]*/.test(cleaned) ||
+    /(?:^|[\s"'`(=:])~[\\/][^\s"'`)]*/.test(cleaned) ||
+    /\bbearer\s+\S+/i.test(cleaned) ||
+    /[?&](?:token|key|secret|password|auth)=/i.test(cleaned)
+  ) {
+    return 'Terre rejected the preview sync command.';
+  }
+  return cleaned.length > 200
+    ? `Terre rejected the preview sync command: ${cleaned.slice(0, 200)}...`
+    : `Terre rejected the preview sync command: ${cleaned}`;
+}
+
 function invalidTerreUrl(): AppError {
   return new AppError(
     'CONFIG_INVALID',
@@ -204,6 +558,7 @@ function initialCapabilities(hasMapping: boolean): TerreCapabilities {
     openApi: 'unknown',
     readGameAssets: hasMapping ? 'unknown' : 'unavailable',
     preview: hasMapping ? 'unknown' : 'unavailable',
+    previewSync: hasMapping ? 'unknown' : 'unavailable',
   };
 }
 

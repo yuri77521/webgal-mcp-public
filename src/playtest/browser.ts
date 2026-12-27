@@ -8,7 +8,16 @@ export function sample() {
   const box = document.getElementById('textBoxMain');
   const hit = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
   const advance = !!hit?.closest('#FullScreenClick');
-  const choice = !!document.querySelector('#chooseContainer > *');
+  // WebGAL 4.6.7's unmountPerform("choose") leaves an empty <div></div> inside #chooseContainer.
+  // Treat #chooseContainer as active only when it has a visible interactive/text child.
+  const choice = Boolean(
+    document.querySelector('#chooseContainer input#user-input') ||
+    Array.from(document.querySelectorAll('#chooseContainer button, #chooseContainer [class*="Choose_item_outer"] > *, #chooseContainer > div > div > div')).some(el => {
+      if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && (el.tagName === 'BUTTON' || (el.textContent ?? '').trim().length > 0);
+    }),
+  );
   if (!box || !advance || choice) return { choice, advance, frame: null, pending: false };
   const parts = Array.from(box.children) as HTMLElement[];
   const body = parts.find(el => el.querySelector('span[id]'));
@@ -153,4 +162,64 @@ export function transitionActive() {
   return document.getAnimations().some(animation =>
     (animation.pending || animation.playState === 'running') &&
     animation.effect?.getTiming().iterations !== Infinity);
+}
+
+// Evaluate in Chrome. Detect WebGAL 4.6.7 choice items (or button fallbacks)
+// and distinguish getUserInput, which shares #chooseContainer.
+export function readChoices() {
+  if (document.querySelector('#chooseContainer input#user-input')) {
+    return { kind: 'input' as const, items: [] as { text: string; disabled: boolean; point: { x: number; y: number } | null }[] };
+  }
+  let nodes = Array.from(document.querySelectorAll('#chooseContainer [class*="Choose_item_outer"] > [class*="Choose_item"]'));
+  if (!nodes.length) {
+    nodes = Array.from(document.querySelectorAll('#chooseContainer [class*="Choose_item_outer"] > div'));
+  }
+  if (!nodes.length) {
+    nodes = Array.from(document.querySelectorAll('#chooseContainer button'));
+  }
+  if (!nodes.length) {
+    // WebGAL 4.6.7 template themes compile choose.scss with Emotion (css-* classes)
+    // while keeping the 3-level structure: Choose_Main > Choose_item_outer > Choose_item.
+    nodes = Array.from(document.querySelectorAll('#chooseContainer > div > div > div'));
+  }
+  const isDisabled = (node: Element | null) => {
+    if (!node) return false;
+    const className = typeof node.className === 'string' ? node.className : '';
+    const style = getComputedStyle(node);
+    return /disabled/i.test(className) ||
+      style.cursor === 'not-allowed' ||
+      style.pointerEvents === 'none' ||
+      node.getAttribute('aria-disabled') === 'true' ||
+      node.hasAttribute('disabled');
+  };
+  const items = nodes.filter(el => {
+    if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }).map(el => {
+    const disabled = isDisabled(el) || isDisabled(el.parentElement);
+    const r = el.getBoundingClientRect();
+    const x = r.x + r.width / 2;
+    const y = r.y + r.height / 2;
+    const hit = document.elementFromPoint(x, y);
+    const point = hit && el.contains(hit) ? { x, y } : null;
+    return { text: (el.textContent ?? '').trim(), disabled, point };
+  });
+  return { kind: 'choose' as const, items };
+}
+
+// Evaluate in Chrome. Read the raw src attribute so "" is not resolved to document.baseURI.
+// Normalize same-origin http(s) URLs and game/bgm relative paths; cross-origin URLs and broken audio return null.
+export function readBgm(): string | null {
+  const el = document.getElementById('currentBgm');
+  if (!(el instanceof HTMLAudioElement)) return null;
+  const raw = el.getAttribute('src');
+  if (raw === null || raw.trim() === '') return '';
+  if (el.error !== null) return null;
+  let url: URL;
+  try { url = new URL(raw, location.href); } catch { return null; }
+  if (!/^https?:$/i.test(url.protocol) || url.origin !== location.origin) return null;
+  const match = /(?:^|\/)game\/bgm\/([^?#]+)/.exec(url.pathname);
+  if (!match) return null;
+  try { return decodeURIComponent(match[1]).slice(0, 512); } catch { return null; }
 }

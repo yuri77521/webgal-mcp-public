@@ -110,7 +110,7 @@ function run({ mode, scene, projectId, needle, firstLine, lastLine = firstLine, 
       ? [{ line: i + 1, text: line.text, ...context(lines, i, 1) }] : []);
   }
   if (mode === 'tester-draft') {
-    check(source?.status === 'unique' && source.evidence === 'linear-prefix' && source.candidates?.length === 1, 'Playback location is ambiguous or lacks verified opening order.');
+    check(source?.status === 'unique' && ['linear-prefix', 'traced-route'].includes(source.evidence) && source.candidates?.length === 1, 'Playback location is ambiguous or lacks verified opening order.');
     const location = source.candidates[0];
     check(location.path === scene.path && location.revision === scene.revision, 'Playback source is stale or belongs to another scene.');
     const selected = cueLine === undefined ? location : location.cues?.find(c => c.line === cueLine);
